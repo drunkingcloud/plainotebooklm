@@ -10,6 +10,7 @@ import { chunkText } from "./chunker.ts";
 import {
   CitationRegistry,
   completeChat,
+  renderFullReadFiles,
   sortFullReadFiles,
   type ChatMessage,
   type ChatProfileLike,
@@ -98,31 +99,15 @@ export function buildReportContext(params: {
   const { kb, scope, fullReadFiles } = params;
   const registry = new CitationRegistry();
 
-  // Tier 1：全文直读
+  // Tier 1：全文直读（复用 chat.ts 的确定性全文渲染，与对话模式保持一致格式）
   if (fullReadFiles && fullReadFiles.length > 0) {
     const sorted = sortFullReadFiles(fullReadFiles);
     const allChunks = sorted.flatMap((f) => f.chunks);
     const citations = registry.register(allChunks);
-    const noByChunk = new Map(citations.map((c) => [c.locator.chunkId, c.displayNo]));
-    const blocks: string[] = [];
-    for (const file of sorted) {
-      const lines = file.content.split("\n");
-      const parts: string[] = [`=== 来源全文：${file.relPath}（共 ${lines.length} 行）===`];
-      for (const chunk of file.chunks) {
-        const no = noByChunk.get(chunk.chunkId);
-        const head = chunk.heading ? ` > ${chunk.heading}` : "";
-        const slice = lines
-          .slice(chunk.startLine - 1, chunk.endLine)
-          .map((l, i) => `L${chunk.startLine + i}: ${l}`)
-          .join("\n");
-        parts.push(`[${no}] ${file.relPath}${head} (L${chunk.startLine}-L${chunk.endLine})\n${slice}`);
-      }
-      blocks.push(parts.join("\n\n"));
-    }
     return {
       mode: "full-read",
       registry,
-      contextText: blocks.join("\n\n---\n\n"),
+      contextText: renderFullReadFiles(citations, sorted),
       hint: null,
     };
   }
@@ -132,7 +117,8 @@ export function buildReportContext(params: {
   const files = kb.listFiles(scope);
   const allLocators = kb.listChunks(scope);
 
-  // 均匀采样代表切片（按文件均衡，覆盖首/中/尾，单次最多取 ~32 片或填满预算）
+  // 跨文件轮询均匀采样（Round-Robin）：先为每篇文档生成覆盖首/中/尾的候选队列，
+  // 再按轮次每篇各取 1 片直到填满预算，确保 30-50 篇大笔记本中排在后面的文件也能被代表。
   const pickEvenly = (targetBudgetChars: number): SourceLocator[] => {
     if (!allLocators.length) return [];
     const byFile = new Map<string, SourceLocator[]>();
@@ -141,38 +127,60 @@ export function buildReportContext(params: {
       list.push(loc);
       byFile.set(loc.file, list);
     }
-    const perFileMax = Math.max(4, Math.floor(36 / Math.max(1, byFile.size)));
-    const picked: SourceLocator[] = [];
+    const perFileMax = Math.max(2, Math.floor(40 / Math.max(1, byFile.size)));
+    const queues: SourceLocator[][] = [];
     for (const list of byFile.values()) {
       if (list.length <= perFileMax) {
-        picked.push(...list);
+        queues.push([...list]);
       } else {
+        const chosen: SourceLocator[] = [];
         for (let i = 0; i < perFileMax; i++) {
-          const idx = Math.min(list.length - 1, Math.round((i * (list.length - 1)) / (perFileMax - 1)));
-          picked.push(list[idx]);
+          const idx = Math.min(list.length - 1, Math.round((i * (list.length - 1)) / Math.max(1, perFileMax - 1)));
+          chosen.push(list[idx]);
         }
+        queues.push(chosen);
       }
     }
     const unique = new Map<number, SourceLocator>();
     let used = 0;
-    for (const loc of picked) {
-      if (unique.has(loc.chunkId)) continue;
-      if (used + loc.text.length > targetBudgetChars && unique.size >= 6) break;
-      unique.set(loc.chunkId, loc);
-      used += loc.text.length;
+    const maxRounds = Math.max(...queues.map((q) => q.length), 0);
+    outer: for (let r = 0; r < maxRounds; r++) {
+      for (const q of queues) {
+        const loc = q[r];
+        if (!loc || unique.has(loc.chunkId)) continue;
+        if (used + loc.text.length > targetBudgetChars && unique.size >= Math.min(6, queues.length)) {
+          break outer;
+        }
+        unique.set(loc.chunkId, loc);
+        used += loc.text.length;
+      }
     }
     return [...unique.values()].sort(
       (a, b) => a.file.localeCompare(b.file) || a.startLine - b.startLine || a.chunkId - b.chunkId,
     );
   };
 
+  // 单文件摘要概览：超大笔记本下花极少 token 让模型俯瞰全部文档，避免遗漏未被抽样到的文件
+  const summaryLines: string[] = [];
+  let summaryChars = 0;
+  for (const f of files) {
+    if (!f.summary) continue;
+    const line = `- ${f.relPath}：${f.summary.replace(/\s+/g, " ").trim().slice(0, 200)}`;
+    if (summaryChars + line.length > 12000) break;
+    summaryLines.push(line);
+    summaryChars += line.length + 1;
+  }
+
   const parts: string[] = [];
+  if (summaryLines.length) {
+    parts.push(`[来源文件摘要概览（共 ${summaryLines.length}/${files.length} 篇含摘要）]\n${summaryLines.join("\n")}`);
+  }
   if (summaries.length > 0) {
     // Tier 2：全书三槽位地图 + 代表性原文切片
     const mapBudget = Math.min(28000, Math.floor(maxChars * 0.35));
     const mapText = buildBookMap(summaries, mapBudget);
     parts.push(`[全书章节导览地图（共 ${summaries.length} 节）]\n${mapText}`);
-    const sampled = pickEvenly(maxChars - mapText.length);
+    const sampled = pickEvenly(Math.max(12000, maxChars - mapText.length - summaryChars));
     const citations = registry.register(sampled);
     const citeBlocks = citations.map(({ displayNo, locator }) => {
       const head = locator.heading ? ` > ${locator.heading}` : "";
@@ -197,7 +205,7 @@ export function buildReportContext(params: {
       .map((o) => `- ${o.file} > ${o.heading || "(正文)"} (L${o.startLine}, ${o.chunkCount} 片)`);
     parts.push(`[来源结构大纲（共 ${files.length} 篇）]\n${outlineLines.join("\n")}`);
   }
-  const sampled = pickEvenly(Math.floor(maxChars * 0.85));
+  const sampled = pickEvenly(Math.max(12000, Math.floor(maxChars * 0.85) - summaryChars));
   const citations = registry.register(sampled);
   const citeBlocks = citations.map(({ displayNo, locator }) => {
     const head = locator.heading ? ` > ${locator.heading}` : "";

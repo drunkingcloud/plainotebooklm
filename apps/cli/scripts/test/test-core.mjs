@@ -924,7 +924,17 @@ segKb.close();
   const sampleDoc = "第七部分：荒野漂泊摩西十诫\n\n摩西在西奈山领受十诫石板。\n\n第八部分：应许之地\n\n约书亚带领众人渡过约旦河。\n";
   const docChunks = chunkText(sampleDoc);
   assert.ok(docChunks.some((c) => c.heading.includes("第七部分")), "chunkText 应对「第七部分」写入 heading");
-  repKb.indexFile("rep-nb", "故事.txt", "sha-story", "utf-8", docChunks);
+  // 模拟旧版 chunker_version=1（无标题）并带已有摘要，验证 hasOutdatedChunkerFiles + 升级重建标题且保留摘要
+  repKb.indexFile("rep-nb", "故事.txt", "sha-story", "utf-8", docChunks.map((c) => ({ ...c, heading: "" })), false, 1);
+  assert.equal(repKb.hasOutdatedChunkerFiles("rep-nb"), true, "旧版切片器索引应被识别为待升级");
+  const storyFileId = repKb.listFiles({ notebookId: "rep-nb" })[0].id;
+  repKb.setInsight(storyFileId, "旧摘要保留测试", ["旧问题"]);
+  const rebuilt = repKb.indexFile("rep-nb", "故事.txt", "sha-story", "utf-8", docChunks);
+  assert.ok(Array.isArray(rebuilt) && rebuilt.length === docChunks.length, "chunker_version 升级时即使 sha256 未变也应重建切片");
+  assert.equal(repKb.hasOutdatedChunkerFiles("rep-nb"), false, "升级后不应再标记为待升级");
+  assert.equal(repKb.indexFile("rep-nb", "故事.txt", "sha-story", "utf-8", docChunks), null, "同版本同哈希应跳过重建");
+  assert.ok(repKb.outline({ notebookId: "rep-nb" }).some((o) => o.heading.includes("第七部分")), "重建后 outline 应包含「第七部分」");
+  assert.equal(repKb.listFiles({ notebookId: "rep-nb" })[0].summary, "旧摘要保留测试", "仅切片器升级不应清空已有文件摘要");
 
   // sortBy: "relevance" 验证（高分结果排第 1，不按行号打乱）
   const relRes = await hybridSearchDetailed(
@@ -940,10 +950,35 @@ segKb.close();
   assert.ok(relRes.locators.length >= 2);
   assert.ok(relRes.locators[0].text.includes("约旦河"), "sortBy=relevance 时高分命中应排在第 1 条");
 
-  // 报告上下文（sampled 兜底）与持久化 CRUD
+  // 报告上下文（Tier 1 全文直读 + Tier 3 sampled 兜底）与持久化 CRUD
+  const repChunks = repKb.listChunks({ notebookId: "rep-nb" });
+  const ctxFull = buildReportContext({
+    kb: repKb,
+    scope: { notebookId: "rep-nb" },
+    fullReadFiles: [{ relPath: "故事.txt", text: sampleDoc, chunks: repChunks }],
+    budgetTokens: 16000,
+  });
+  assert.equal(ctxFull.mode, "full-read");
+  assert.ok(ctxFull.contextText.includes("[1]"), "全文直读报告上下文应含编号");
+  assert.ok(ctxFull.contextText.includes("摩西在西奈山领受十诫石板"), "全文直读报告上下文应含原文");
+
   const ctx = buildReportContext({ kb: repKb, scope: { notebookId: "rep-nb" }, fullReadFiles: null, budgetTokens: 16000 });
   assert.equal(ctx.mode, "sampled");
   assert.ok(ctx.registry.all().length >= 1);
+  assert.ok(ctx.contextText.includes("[来源文件摘要概览"), "Tier 3 报告上下文应注入单文件摘要概览");
+  assert.ok(ctx.contextText.includes("旧摘要保留测试"), "单文件摘要概览应包含已有摘要内容");
+
+  // 多文件大体积轮询采样验证：6 篇各有长文，紧预算下每篇仍至少分到 1 片
+  const bigNbId = "big-rep-nb";
+  repKb.upsertNotebook(bigNbId, "多文档大库", "/tmp/big-rep");
+  for (let i = 1; i <= 6; i++) {
+    const body = Array.from({ length: 4 }, (_, p) => `文档${i}第${p + 1}段：` + "内容".repeat(400)).join("\n\n");
+    repKb.indexFile(bigNbId, `doc-${i}.txt`, `sha-doc-${i}`, "utf-8", chunkText(body));
+  }
+  const bigCtx = buildReportContext({ kb: repKb, scope: { notebookId: bigNbId }, fullReadFiles: null, budgetTokens: 4000 });
+  const coveredFiles = new Set(bigCtx.registry.all().map((c) => c.locator.file));
+  assert.equal(coveredFiles.size, 6, `跨文件轮询采样应覆盖全部 6 篇文档，实际仅覆盖 ${coveredFiles.size} 篇`);
+  repKb.deleteNotebook(bigNbId);
   const msgs = buildReportMessages({ templateKey: REPORT_TEMPLATES[0].key, contextText: ctx.contextText, notebookName: "架构与压测研究" });
   assert.equal(msgs.length, 4);
 

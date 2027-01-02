@@ -3,7 +3,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { toFtsText, toFtsQuery } from "./tokenizer.ts";
 import { l2Normalize, vecToBlob, blobToVec, topKCosine } from "./vector-math.ts";
-import type { Chunk } from "./chunker.ts";
+import { CHUNKER_VERSION, type Chunk } from "./chunker.ts";
 import type { Scope, SourceLocator } from "./types.ts";
 
 const SCHEMA = `
@@ -23,6 +23,7 @@ CREATE TABLE IF NOT EXISTS files (
   char_count INTEGER NOT NULL,
   is_ai_note INTEGER NOT NULL DEFAULT 0,
   summary TEXT,
+  chunker_version INTEGER NOT NULL DEFAULT 1,
   indexed_at TEXT NOT NULL DEFAULT (datetime('now')),
   UNIQUE(notebook_id, rel_path)
 );
@@ -144,6 +145,9 @@ export class KnowledgeBase {
     const cols = this.db.prepare("PRAGMA table_info(files)").all() as { name: string }[];
     if (!cols.some((c) => c.name === "suggested_questions")) {
       this.db.exec("ALTER TABLE files ADD COLUMN suggested_questions TEXT");
+    }
+    if (!cols.some((c) => c.name === "chunker_version")) {
+      this.db.exec("ALTER TABLE files ADD COLUMN chunker_version INTEGER NOT NULL DEFAULT 1");
     }
     const msgCols = this.db.prepare("PRAGMA table_info(messages)").all() as { name: string }[];
     if (!msgCols.some((c) => c.name === "mode")) {
@@ -339,10 +343,20 @@ export class KnowledgeBase {
     return row?.c === 1;
   }
 
-  // 写入/更新一个文件及其切片；内容哈希未变时跳过，返回 null。
-  indexFile(notebookId: string, relPath: string, sha256: string, encoding: string, chunks: Chunk[], isAiNote = false): number[] | null {
-    const existing = this.db.prepare("SELECT id, sha256 FROM files WHERE notebook_id = ? AND rel_path = ?").get(notebookId, relPath) as { id: number; sha256: string } | undefined;
-    if (existing && existing.sha256 === sha256) return null;
+  // 写入/更新一个文件及其切片；内容哈希与切片器版本均未变时跳过，返回 null。
+  indexFile(
+    notebookId: string,
+    relPath: string,
+    sha256: string,
+    encoding: string,
+    chunks: Chunk[],
+    isAiNote = false,
+    chunkerVersion = CHUNKER_VERSION,
+  ): number[] | null {
+    const existing = this.db.prepare("SELECT id, sha256, chunker_version FROM files WHERE notebook_id = ? AND rel_path = ?").get(notebookId, relPath) as
+      | { id: number; sha256: string; chunker_version: number }
+      | undefined;
+    if (existing && existing.sha256 === sha256 && Number(existing.chunker_version) === chunkerVersion) return null;
     const charCount = chunks.reduce((s, c) => s + c.text.length, 0);
     this.db.exec("BEGIN");
     try {
@@ -353,13 +367,20 @@ export class KnowledgeBase {
         for (const { id } of old) this.db.prepare("DELETE FROM chunks_fts WHERE rowid = ?").run(id);
         this.db.prepare("DELETE FROM section_summaries WHERE file_id = ?").run(fileId);
         this.db.prepare("DELETE FROM chunks WHERE file_id = ?").run(fileId);
-        this.db.prepare(
-          "UPDATE files SET sha256 = ?, encoding = ?, char_count = ?, summary = NULL, suggested_questions = NULL, indexed_at = datetime('now') WHERE id = ?",
-        ).run(sha256, encoding, charCount, fileId);
+        if (existing.sha256 === sha256) {
+          // 仅切片规则升级（内容未变）：保留已有文件摘要与推荐问题，仅更新切片与版本号
+          this.db.prepare(
+            "UPDATE files SET encoding = ?, char_count = ?, chunker_version = ?, indexed_at = datetime('now') WHERE id = ?",
+          ).run(encoding, charCount, chunkerVersion, fileId);
+        } else {
+          this.db.prepare(
+            "UPDATE files SET sha256 = ?, encoding = ?, char_count = ?, chunker_version = ?, summary = NULL, suggested_questions = NULL, indexed_at = datetime('now') WHERE id = ?",
+          ).run(sha256, encoding, charCount, chunkerVersion, fileId);
+        }
       } else {
         const info = this.db.prepare(
-          "INSERT INTO files(notebook_id, rel_path, sha256, encoding, char_count, is_ai_note) VALUES (?, ?, ?, ?, ?, ?)",
-        ).run(notebookId, relPath, sha256, encoding, charCount, isAiNote ? 1 : 0);
+          "INSERT INTO files(notebook_id, rel_path, sha256, encoding, char_count, is_ai_note, chunker_version) VALUES (?, ?, ?, ?, ?, ?, ?)",
+        ).run(notebookId, relPath, sha256, encoding, charCount, isAiNote ? 1 : 0, chunkerVersion);
         fileId = Number(info.lastInsertRowid);
       }
       const chunkIds: number[] = [];
@@ -377,6 +398,13 @@ export class KnowledgeBase {
       this.db.exec("ROLLBACK");
       throw err;
     }
+  }
+
+  hasOutdatedChunkerFiles(notebookId: string, targetVersion = CHUNKER_VERSION): boolean {
+    const row = this.db
+      .prepare("SELECT 1 AS hit FROM files WHERE notebook_id = ? AND chunker_version < ? LIMIT 1")
+      .get(notebookId, targetVersion) as { hit: number } | undefined;
+    return Boolean(row);
   }
 
   missingEmbeddingChunks(notebookId: string, relPath: string, profileId: string): { chunkId: number; text: string }[] {

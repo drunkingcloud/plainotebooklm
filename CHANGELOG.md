@@ -2,7 +2,7 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 风格；尚未发布正式版本，条目按日期记录里程碑。
 
-## [Unreleased]
+## [0.4.0] - 2027-01-03
 
 ### Added
 - **桌面端内置 Streamable HTTP MCP 服务与外部 Agent 一键接入**（`apps/desktop/src/mcp-server.mjs`、`main.mjs`、`preload.cjs`、`renderer/{index.html,styles.css,app.js}`）：
@@ -10,16 +10,18 @@
   - 默认严格遵守 4 只读工具契约（`list_sources` / `get_outline` / `search_knowledge` / `read_source`，参数绝不接受 `scope`，作用域动态跟随桌面端当前激活笔记本），并暴露 `plainotebooklm://notebook/overview` 只读 Resource。
   - 支持在设置弹窗显式勾选开放深读工具（`grep_text`、`read_segment`）与委托问答（`ask_notebook`，复用桌面端全文直读/分段精读/深度翻书引擎返回带行号引用的源锚定答案，不写入桌面端可见对话列表）。
   - 设置弹窗新增第 4 个 Tab「MCP 接入」：展示运行状态与当前跟随笔记本、服务开关/端口/权限勾选、Token 显示/复制/重置、一键复制多客户端配置（Antigravity / Claude Code / Cursor / Claude Desktop Stdio）以及最近 20 条外部调用记录。
-- **Stdio CLI MCP 零配置增强**（`apps/cli/src/kb.mjs`）：未传 `KB_DB` 时自动发现桌面端 `userData/kb.db` 与 `config.json` 并按同源规则复用系统凭据管理器 Key；`--notebook` 支持按名称/ID 解析，省略时自动跟随桌面端当前激活笔记本；新增可选 `--extended` 开放 `grep_text` / `read_segment`（默认仍为 4 工具），新增 `plainotebooklm://notebook/overview` Resource；同步同步脱敏 `mcpToken`、版本号与 `neighbor_radius` 上限。
-- **MCP 外部 Agent 实测优化**（`apps/desktop/src/mcp-server.mjs`、`packages/core/src/{retrieval.ts,tools.ts,chunker.ts}`）：
-  - 修复 `ask_notebook` 在全文直读模式下将全部未引用切片原文一并返回导致响应体膨胀的问题：仅保留答案实际引用的条目、将跳跃编号（如 `[20]`）紧凑重排为 `[1]`/`[2]`，并将每条摘录截断为 ≤240 字（响应体积从 12.7 万字降至 ~1 千字量级）；
+- **Stdio CLI MCP 零配置增强**（`apps/cli/src/kb.mjs`）：未传 `KB_DB` 时自动发现桌面端 `userData/kb.db` 与 `config.json` 并按同源规则复用系统凭据管理器 Key；`--notebook` 支持按名称/ID 解析，省略时自动跟随桌面端当前激活笔记本；新增可选 `--extended` 开放 `grep_text` / `read_segment`（默认仍为 4 工具），新增 `plainotebooklm://notebook/overview` Resource；同步脱敏 `mcpToken`、版本号与 `neighbor_radius` 上限。
+- **MCP 外部 Agent 实测优化**（`apps/desktop/src/mcp-server.mjs`、`packages/core/src/{retrieval.ts,tools.ts,chunker.ts,db.ts}`）：
+  - 修复 `ask_notebook` 在全文直读模式下将全部未引用切片原文一并返回导致响应体膨胀的问题：仅保留答案实际引用的条目、将跳跃编号（含 `[20]` 与全角 `【20】`）紧凑重排为 `[1]`/`[2]`，并将每条摘录截断为 ≤240 字（响应体积从 12.7 万字降至 ~1 千字量级）；
   - `hybridSearchDetailed` 新增 `sortBy: "relevance" | "position"` 参数，`search_knowledge` 默认按相关度降序返回并在片段头透出 `score`，避免首条结果被前文低分片段顶替；
-  - 扩展 `PLAIN_CHAPTER_RE` 纯文本章节识别正则，新增匹配「部分 / 编 / 幕 / 讲 / 课 / 辑 / 册」（如「第七部分：荒野漂泊摩西十诫」），提升无 Markdown 标题书籍的章节大纲识别率。
-- **报告模式、后台自动摘要与多文档聚合命名**（`packages/core/src/{reports.ts,db.ts}`、`apps/desktop/src/{main.mjs,preload.cjs,renderer/*}`）：
-  - 主区顶栏新增「对话 | 报告」双视图切换（共用右侧原文抽屉，报告内 `[N]` 引用直接点击定位原文）；内置 4 个泛用预设模板（简报文档 / 学习指南 / 常见问题 / 脉络与实体）、自定义报告与「✨ 智能推荐格式」；长文报告采用三级上下文策略（全文直读 / 全书地图+代表切片 / 均匀采样兜底），落库 `reports` 表并支持流式生成/停止、复制、导出 `.md` 与存为笔记；
+  - 扩展 `PLAIN_CHAPTER_RE` 纯文本章节识别正则，新增匹配「部分 / 编 / 幕 / 讲 / 课 / 辑 / 册」（如「第七部分：荒野漂泊摩西十诫」），并引入 `CHUNKER_VERSION = 2` 与 `files.chunker_version` 迁移列，启动或切换旧笔记本时自动平滑重建旧索引章节标题且保留已有摘要与推荐问题。
+- **报告工作室、并发生成、Markdown 排版与多文档聚合命名**（`packages/core/src/{reports.ts,db.ts}`、`apps/desktop/src/{main.mjs,preload.cjs,renderer/*}`）：
+  - 主区顶栏新增「对话 | 报告」双视图切换（共用右侧原文抽屉，报告内 `[N]` 引用直接点击定位原文）；内置 4 个泛用预设模板（简报文档 / 学习指南 / 常见问题 / 脉络与实体）、自定义报告与「✨ 智能推荐格式」，落库 `reports` 表并支持复制、导出 `.md` 与存为笔记；
+  - 支持**多份报告并发生成**、按笔记本隔离的任务列表（「进行中」虚线芯片随时切回看流式进展 + 失败任务「重试/关闭」+ 预设防误双击去重）、左侧边栏跨本实时进度条、顶部标签角标与 80ms 流式 Markdown 节流渲染（完整支持标题/段落/列表/表格/引用块/代码块与暗色模式）；
+  - **超大体积笔记本报告加固**：三级上下文拼装（全文直读 / 全书地图+代表切片 / 均匀采样兜底），`reports:generate` 新增全文超限 `isContextOverflow` 自动降级，多文档大库改用跨文件轮询采样（Round-Robin）并注入单文件摘要概览；
   - 导入/扫描后支持低并发后台自动生成来源摘要与推荐问题（设置页可开关），并对未手动命名的自由笔记本执行跨多文档聚合自动命名（离线按公共前缀或「首文件名 等 N 篇」兜底；管理弹窗新增「✨ AI 建议名称」）；
-  - 界面打磨：清理笔记本下拉框里的 `[目录]` 与 `(数字)` 括号计数、左下角「模型设置」更名为「设置」、「生成摘要与问题」更名为「生成报告与问题建议」。
-- **测试覆盖**：新增 `apps/desktop/scripts/test-mcp-server.mjs`（含 `ask_notebook` 引用紧凑重排与体积门禁），`test-core.mjs` 补齐章节正则、相关度排序、报告 CRUD 与多文档命名单测，`test-mcp-sdk.mjs` 补充 `--extended` 冒烟；全套 7 项检查全部通过。
+  - 界面与稳定性加固：清理笔记本下拉框里的 `[目录]` 与 `(数字)` 括号计数、左下角「模型设置」更名为「设置」、「生成摘要与问题」更名为「生成报告与问题建议」；主进程新增 `app.requestSingleInstanceLock()` 单实例锁与 `render-process-gone` 崩溃自动恢复，删笔记本与退出时统一中止在跑任务。
+- **测试覆盖**：新增 `apps/desktop/scripts/test-mcp-server.mjs`（含 `ask_notebook` 引用紧凑重排、全角 `【20】` 重排与体积门禁），`test-core.mjs` 补齐章节正则、`chunker_version` 升级、相关度排序、Tier 1 全文报告、6 篇大库轮询采样、摘要概览注入、报告 CRUD 与多文档命名单测，`test-mcp-sdk.mjs` 补充 `--extended` 冒烟；全套 7 项检查全部通过。
 
 ## [0.3.1] - 2027-01-03
 

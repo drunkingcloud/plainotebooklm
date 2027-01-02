@@ -754,8 +754,256 @@ $("gen-insights").addEventListener("click", async () => {
 let activeMainView = "chat";
 let cachedReports = [];
 let selectedReportId = null;
-let currentReportRequestId = null;
-let streamingReportRaw = "";
+// 并发报告任务表：requestId -> { requestId, notebookId, notebookName, templateKey, title, customPrompt, allowedFileIds, status, raw, reasoning, error }
+const runningReports = new Map();
+let activeReportRequestId = null;
+let reportProgressRenderTimer = null;
+let streamingReportRenderTimer = null;
+
+function getCurrentNotebookId() {
+  return $("notebook-select")?.value || "";
+}
+
+function getCurrentNotebookName() {
+  const sel = $("notebook-select");
+  if (!sel || sel.selectedIndex < 0) return "";
+  return sel.options[sel.selectedIndex]?.textContent || "";
+}
+
+function formatInlineMarkdown(rawText, citationsByNo) {
+  let html = escapeHtml(rawText);
+  // 行内代码先占位，避免内部星号或编号被误处理
+  const codeSlots = [];
+  html = html.replace(/`([^`\n]+)`/g, (_m, code) => {
+    const idx = codeSlots.length;
+    codeSlots.push(`<code>${code}</code>`);
+    return `\u0000CODE${idx}\u0000`;
+  });
+  html = html.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  html = html.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, "$1<em>$2</em>");
+  html = html.replace(
+    /\[(?:N)?(\d+(?:\s*[,，]\s*\d+)*)\]|\[N\](\d+)|【(\d+(?:\s*[,，]\s*\d+)*)】/g,
+    (match, a, b, c) => {
+      const raw = a ?? b ?? c;
+      if (!raw) return match;
+      const parts = raw.split(/[,，]/).map((s) => Number(s.trim())).filter((n) => n > 0);
+      const valid = parts.filter((n) => citationsByNo.has(n));
+      if (!valid.length) return match;
+      return parts.map((n) => (
+        citationsByNo.has(n)
+          ? `<button type="button" class="cite-badge" data-no="${n}">${n}</button>`
+          : `[${n}]`
+      )).join("");
+    },
+  );
+  html = html.replace(/\u0000CODE(\d+)\u0000/g, (_m, i) => codeSlots[Number(i)] ?? "");
+  return html;
+}
+
+function renderReportMarkdown(el, text, citationsByNo) {
+  const lines = trimLeading(String(text || "")).replace(/\r\n?/g, "\n").split("\n");
+  const out = [];
+  let i = 0;
+  const isTableSep = (line) => /^\s*\|?(?:\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$/.test(line);
+  const splitTableRow = (line) => line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map((c) => c.trim());
+
+  while (i < lines.length) {
+    const line = lines[i];
+    const trimmed = line.trim();
+    if (!trimmed) { i += 1; continue; }
+
+    // 代码块
+    if (/^```/.test(trimmed)) {
+      const codeLines = [];
+      i += 1;
+      while (i < lines.length && !/^```/.test(lines[i].trim())) {
+        codeLines.push(lines[i]);
+        i += 1;
+      }
+      if (i < lines.length) i += 1;
+      out.push(`<pre><code>${escapeHtml(codeLines.join("\n"))}</code></pre>`);
+      continue;
+    }
+
+    // 标题
+    const hMatch = trimmed.match(/^(#{1,4})\s+(.+)$/);
+    if (hMatch) {
+      const lvl = hMatch[1].length;
+      out.push(`<h${lvl}>${formatInlineMarkdown(hMatch[2], citationsByNo)}</h${lvl}>`);
+      i += 1;
+      continue;
+    }
+
+    // 分隔线
+    if (/^(?:---+|\*\*\*+|___+)$/.test(trimmed)) {
+      out.push("<hr>");
+      i += 1;
+      continue;
+    }
+
+    // Markdown 表格
+    if (trimmed.includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1])) {
+      const headers = splitTableRow(line);
+      i += 2;
+      const rows = [];
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+        rows.push(splitTableRow(lines[i]));
+        i += 1;
+      }
+      const thead = `<thead><tr>${headers.map((h) => `<th>${formatInlineMarkdown(h, citationsByNo)}</th>`).join("")}</tr></thead>`;
+      const tbody = `<tbody>${rows.map((r) => `<tr>${headers.map((_, idx) => `<td>${formatInlineMarkdown(r[idx] ?? "", citationsByNo)}</td>`).join("")}</tr>`).join("")}</tbody>`;
+      out.push(`<table>${thead}${tbody}</table>`);
+      continue;
+    }
+
+    // 引用块
+    if (/^>\s?/.test(trimmed)) {
+      const quoteLines = [];
+      while (i < lines.length && /^>\s?/.test(lines[i].trim())) {
+        quoteLines.push(lines[i].trim().replace(/^>\s?/, ""));
+        i += 1;
+      }
+      out.push(`<blockquote>${quoteLines.map((q) => formatInlineMarkdown(q, citationsByNo)).join("<br>")}</blockquote>`);
+      continue;
+    }
+
+    // 无序列表
+    if (/^[-*•]\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length && /^[-*•]\s+/.test(lines[i].trim())) {
+        items.push(`<li>${formatInlineMarkdown(lines[i].trim().replace(/^[-*•]\s+/, ""), citationsByNo)}</li>`);
+        i += 1;
+      }
+      out.push(`<ul>${items.join("")}</ul>`);
+      continue;
+    }
+
+    // 有序列表
+    if (/^\d+[.)]\s+/.test(trimmed)) {
+      const items = [];
+      while (i < lines.length && /^\d+[.)]\s+/.test(lines[i].trim())) {
+        items.push(`<li>${formatInlineMarkdown(lines[i].trim().replace(/^\d+[.)]\s+/, ""), citationsByNo)}</li>`);
+        i += 1;
+      }
+      out.push(`<ol>${items.join("")}</ol>`);
+      continue;
+    }
+
+    // 普通段落（合并连续非特殊行）
+    const paraLines = [];
+    while (
+      i < lines.length &&
+      lines[i].trim() &&
+      !/^(?:```|#{1,4}\s+|>\s?|[-*•]\s+|\d+[.)]\s+|(?:---+|\*\*\*+|___+)$)/.test(lines[i].trim()) &&
+      !(lines[i].includes("|") && i + 1 < lines.length && isTableSep(lines[i + 1]))
+    ) {
+      paraLines.push(lines[i].trim());
+      i += 1;
+    }
+    out.push(`<p>${paraLines.map((p) => formatInlineMarkdown(p, citationsByNo)).join("<br>")}</p>`);
+  }
+
+  el.innerHTML = out.join("");
+  el.querySelectorAll(".cite-badge").forEach((chip) => {
+    chip.addEventListener("click", () => showCitation(Number(chip.dataset.no), citationsByNo));
+  });
+}
+
+function getRunningJobs(onlyCurrentNotebook = false) {
+  const curNbId = getCurrentNotebookId();
+  return [...runningReports.values()].filter(
+    (j) => j.status === "running" && (!onlyCurrentNotebook || !curNbId || j.notebookId === curNbId),
+  );
+}
+
+function getNotebookJobs() {
+  const curNbId = getCurrentNotebookId();
+  return [...runningReports.values()].filter((j) => !curNbId || j.notebookId === curNbId);
+}
+
+function formatJobProgressText(job) {
+  if (job.status === "error") return "生成失败";
+  if (job.status === "aborted") return "已停止";
+  if (job.raw.length > 0) return `已输出 ${job.raw.length} 字`;
+  if (job.reasoning.length > 0) return `思考中 ${job.reasoning.length} 字`;
+  return "准备中…";
+}
+
+function syncReportProgressUi() {
+  const activeJobs = getRunningJobs(false);
+  const curNbId = getCurrentNotebookId();
+  // 1. 顶部「报告」Tab 实时角标
+  const reportsTab = document.querySelector('[data-main-view="reports"]');
+  if (reportsTab) {
+    reportsTab.textContent = activeJobs.length ? `报告 (${activeJobs.length})` : "报告";
+  }
+  // 2. 左侧边栏实时进度条（跨笔记本展示，点击自动切回对应笔记本并查看流式进展）
+  const jobsBar = $("report-jobs-bar");
+  if (jobsBar) {
+    jobsBar.textContent = "";
+    if (!activeJobs.length) {
+      jobsBar.hidden = true;
+    } else {
+      jobsBar.hidden = false;
+      for (const job of activeJobs) {
+        const pill = document.createElement("button");
+        pill.type = "button";
+        pill.className = "report-job-pill";
+        pill.title = "点击查看该报告实时生成进度";
+        const left = document.createElement("span");
+        left.className = "report-job-pill-left";
+        const dot = document.createElement("span");
+        dot.className = "report-pulse-dot";
+        const name = document.createElement("span");
+        const prefix = job.notebookId && curNbId && job.notebookId !== curNbId && job.notebookName
+          ? `[${job.notebookName}] `
+          : "";
+        name.textContent = `${prefix}生成报告：${job.title}`;
+        left.append(dot, name);
+        const meta = document.createElement("span");
+        meta.className = "report-job-pill-meta";
+        meta.textContent = formatJobProgressText(job);
+        pill.append(left, meta);
+        pill.addEventListener("click", async () => {
+          if (job.notebookId && job.notebookId !== getCurrentNotebookId()) {
+            try {
+              await window.kb.switchNotebook(job.notebookId);
+              await switchNotebookView();
+            } catch { /* ignore */ }
+          }
+          switchMainView("reports");
+          showRunningReport(job.requestId);
+        });
+        jobsBar.appendChild(pill);
+      }
+    }
+  }
+}
+
+function scheduleStreamingReportRender(reqId) {
+  if (streamingReportRenderTimer) return;
+  streamingReportRenderTimer = setTimeout(() => {
+    streamingReportRenderTimer = null;
+    if (activeReportRequestId !== reqId) return;
+    const job = runningReports.get(reqId);
+    if (!job) return;
+    $("report-reader-badge").textContent = formatJobProgressText(job);
+    if (job.raw) renderReportMarkdown($("report-reader-body"), job.raw, new Map());
+    if (job.reasoning) {
+      $("report-reasoning-box").hidden = false;
+      $("report-reasoning-pre").textContent = job.reasoning;
+    }
+  }, 80);
+}
+
+function scheduleReportProgressRefresh() {
+  if (reportProgressRenderTimer) return;
+  reportProgressRenderTimer = setTimeout(() => {
+    reportProgressRenderTimer = null;
+    syncReportProgressUi();
+    renderReportHistory();
+  }, 220);
+}
 
 function switchMainView(viewName) {
   activeMainView = viewName === "reports" ? "reports" : "chat";
@@ -797,18 +1045,27 @@ function renderReportPresets() {
   const grid = $("report-presets-grid");
   if (!grid) return;
   grid.textContent = "";
+  const runningKeys = new Set(getRunningJobs(true).map((j) => j.templateKey));
   for (const tpl of reportPresets) {
     const card = document.createElement("button");
     card.type = "button";
     card.className = "report-preset-card";
-    card.disabled = Boolean(currentReportRequestId);
+    const head = document.createElement("span");
+    head.className = "report-preset-head";
     const title = document.createElement("span");
     title.className = "report-preset-title";
     title.textContent = tpl.name;
+    head.appendChild(title);
+    if (runningKeys.has(tpl.key)) {
+      const tag = document.createElement("span");
+      tag.className = "report-running-tag";
+      tag.textContent = "生成中…";
+      head.appendChild(tag);
+    }
     const desc = document.createElement("span");
     desc.className = "report-preset-desc";
     desc.textContent = tpl.shortDesc;
-    card.append(title, desc);
+    card.append(head, desc);
     card.addEventListener("click", () => startReportGeneration({ templateKey: tpl.key, customTitle: tpl.name }));
     grid.appendChild(card);
   }
@@ -824,18 +1081,27 @@ function renderSuggestedFormats() {
   }
   wrap.hidden = false;
   grid.textContent = "";
+  const runningTitles = new Set(getRunningJobs(true).map((j) => j.title));
   for (const fmt of suggestedFormats) {
     const card = document.createElement("button");
     card.type = "button";
     card.className = "report-preset-card";
-    card.disabled = Boolean(currentReportRequestId);
+    const head = document.createElement("span");
+    head.className = "report-preset-head";
     const title = document.createElement("span");
     title.className = "report-preset-title";
     title.textContent = `✨ ${fmt.title}`;
+    head.appendChild(title);
+    if (runningTitles.has(fmt.title)) {
+      const tag = document.createElement("span");
+      tag.className = "report-running-tag";
+      tag.textContent = "生成中…";
+      head.appendChild(tag);
+    }
     const desc = document.createElement("span");
     desc.className = "report-preset-desc";
     desc.textContent = fmt.description;
-    card.append(title, desc);
+    card.append(head, desc);
     card.addEventListener("click", () =>
       startReportGeneration({ templateKey: "suggested", customTitle: fmt.title, customPrompt: fmt.prompt }));
     grid.appendChild(card);
@@ -846,17 +1112,37 @@ function renderReportHistory() {
   const box = $("report-history-list");
   if (!box) return;
   box.textContent = "";
-  if (!cachedReports.length) {
+  const jobs = getNotebookJobs();
+  if (!jobs.length && !cachedReports.length) {
     const empty = document.createElement("span");
     empty.className = "muted";
-    empty.textContent = "尚无已保存报告，点击上方模板即可生成。";
+    empty.textContent = "尚无已保存报告，点击上方模板即可生成（支持同时生成多份）。";
     box.appendChild(empty);
     return;
   }
+  // 1. 进行中/刚出错的报告置顶展示，随时可点回查看流式进展
+  for (const job of jobs) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    const isActive = activeReportRequestId === job.requestId;
+    chip.className = `report-history-chip${job.status === "running" ? " is-running" : ""}${job.status === "error" ? " is-error" : ""}${isActive ? " is-active" : ""}`;
+    if (job.status === "running") {
+      const dot = document.createElement("span");
+      dot.className = "report-pulse-dot";
+      chip.appendChild(dot);
+    }
+    const label = document.createElement("span");
+    label.textContent = `${job.title}（${formatJobProgressText(job)}）`;
+    chip.appendChild(label);
+    chip.addEventListener("click", () => showRunningReport(job.requestId));
+    box.appendChild(chip);
+  }
+  // 2. 已保存报告
   for (const rep of cachedReports) {
     const chip = document.createElement("button");
     chip.type = "button";
-    chip.className = `report-history-chip${rep.id === selectedReportId ? " is-active" : ""}`;
+    const isActive = !activeReportRequestId && rep.id === selectedReportId;
+    chip.className = `report-history-chip${isActive ? " is-active" : ""}`;
     chip.textContent = rep.title || "未命名报告";
     chip.addEventListener("click", () => showReport(rep));
     box.appendChild(chip);
@@ -869,14 +1155,45 @@ const REPORT_MODE_LABELS = {
   sampled: "均匀采样",
 };
 
+function showRunningReport(reqId) {
+  const job = runningReports.get(reqId);
+  const reader = $("report-reader");
+  if (!reader || !job) return;
+  activeReportRequestId = reqId;
+  selectedReportId = null;
+  reader.hidden = false;
+  $("report-reader-title").textContent = job.status === "running" ? `${job.title}（生成中…）` : job.title;
+  $("report-reader-badge").textContent = formatJobProgressText(job);
+  $("report-reader-hint").hidden = true;
+  $("report-abort-btn").hidden = job.status !== "running";
+  $("report-retry-btn").hidden = job.status !== "error";
+  $("report-dismiss-btn").hidden = job.status === "running";
+  $("report-copy-btn").hidden = true;
+  $("report-export-btn").hidden = true;
+  $("report-savenote-btn").hidden = true;
+  $("report-delete-btn").hidden = true;
+  const hasReasoning = Boolean(job.reasoning);
+  $("report-reasoning-box").hidden = !hasReasoning;
+  $("report-reasoning-pre").textContent = job.reasoning || "";
+  if (job.status === "error") {
+    $("report-reader-body").textContent = `生成失败：${job.error || "未知错误"}`;
+  } else if (job.raw) {
+    renderReportMarkdown($("report-reader-body"), job.raw, new Map());
+  } else {
+    $("report-reader-body").textContent = job.status === "aborted" ? "已停止生成。" : "正在阅读资料并组织报告结构…";
+  }
+  renderReportHistory();
+}
+
 function showReport(report, hint = "") {
   const reader = $("report-reader");
   if (!reader) return;
   if (!report) {
-    reader.hidden = true;
+    if (!activeReportRequestId) reader.hidden = true;
     selectedReportId = null;
     return;
   }
+  activeReportRequestId = null;
   selectedReportId = report.id;
   reader.hidden = false;
   $("report-reader-title").textContent = report.title || "资料报告";
@@ -889,14 +1206,16 @@ function showReport(report, hint = "") {
     hintEl.hidden = !hint;
   }
   $("report-abort-btn").hidden = true;
+  $("report-retry-btn").hidden = true;
+  $("report-dismiss-btn").hidden = true;
   $("report-copy-btn").hidden = false;
   $("report-export-btn").hidden = false;
   $("report-savenote-btn").hidden = false;
   $("report-delete-btn").hidden = false;
   $("report-reasoning-box").hidden = true;
   $("report-reasoning-pre").textContent = "";
-  const map = new Map((report.citations ?? []).map((c) => [c.displayNo, c.locator]));
-  renderAnswer($("report-reader-body"), report.content || "", map);
+  const map = new Map((report.citations ?? []).map((c) => [c.displayNo, c]));
+  renderReportMarkdown($("report-reader-body"), report.content || "", map);
   renderReportHistory();
 }
 
@@ -906,88 +1225,181 @@ async function refreshReports() {
     if (Array.isArray(tpls) && tpls.length) reportPresets = tpls;
   } catch { /* fallback */ }
   renderReportPresets();
+  renderSuggestedFormats();
   cachedReports = await window.kb.listReports();
-  const existing = cachedReports.find((r) => r.id === selectedReportId) ?? cachedReports[0] ?? null;
-  if (!currentReportRequestId) {
-    showReport(existing);
+  const curNbId = getCurrentNotebookId();
+  const activeJob = activeReportRequestId ? runningReports.get(activeReportRequestId) : null;
+  if (activeJob && (!curNbId || activeJob.notebookId === curNbId)) {
+    showRunningReport(activeReportRequestId);
+  } else {
+    activeReportRequestId = null;
+    const curNbJobs = getNotebookJobs();
+    const existing = cachedReports.find((r) => r.id === selectedReportId) ?? cachedReports[0] ?? null;
+    if (existing) showReport(existing);
+    else if (curNbJobs.length) showRunningReport(curNbJobs[0].requestId);
+    else showReport(null);
   }
   renderReportHistory();
+  syncReportProgressUi();
 }
 
-async function startReportGeneration({ templateKey, customTitle = "", customPrompt = "" }) {
-  if (currentReportRequestId) return;
-  const allowedFileIds = getCheckedFileIds();
+async function startReportGeneration({ templateKey, customTitle = "", customPrompt = "", allowedFileIds: presetFileIds = null }) {
+  const allowedFileIds = Array.isArray(presetFileIds) && presetFileIds.length ? presetFileIds : getCheckedFileIds();
   if (!allowedFileIds.length) {
     setScanStatus("请先在左侧勾选至少一个来源文件后再生成报告。", true);
     return;
   }
-  switchMainView("reports");
+  const nbId = getCurrentNotebookId();
+  const nbName = getCurrentNotebookName();
+  const title = String(customTitle || "").trim() || reportPresets.find((t) => t.key === templateKey)?.name || "自定义报告";
+
+  // 防止手滑双击同一预设模板重复扣 token；自定义报告允许并发多份
+  if (templateKey !== "custom") {
+    const dup = getRunningJobs(true).find(
+      (j) => j.templateKey === templateKey && (templateKey !== "suggested" || j.title === title),
+    );
+    if (dup) {
+      if (activeMainView !== "reports") switchMainView("reports");
+      showRunningReport(dup.requestId);
+      setScanStatus(`「${title}」正在生成中，已为你切到实时进度。`);
+      return;
+    }
+    // 清理同笔记本下该模板之前的失败残留
+    for (const [id, j] of runningReports.entries()) {
+      if (j.notebookId === nbId && j.status === "error" && j.templateKey === templateKey && j.title === title) {
+        runningReports.delete(id);
+      }
+    }
+  }
+
   const reqId = `rep-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-  currentReportRequestId = reqId;
-  streamingReportRaw = "";
+  const job = {
+    requestId: reqId,
+    notebookId: nbId,
+    notebookName: nbName,
+    templateKey,
+    title,
+    customPrompt,
+    allowedFileIds,
+    status: "running",
+    raw: "",
+    reasoning: "",
+    error: "",
+  };
+  runningReports.set(reqId, job);
+  activeReportRequestId = reqId;
+  selectedReportId = null;
+
+  if (activeMainView !== "reports") {
+    switchMainView("reports");
+  }
   renderReportPresets();
   renderSuggestedFormats();
-
-  const reader = $("report-reader");
-  reader.hidden = false;
-  $("report-reader-title").textContent = `${customTitle || "正在生成报告"}…`;
-  $("report-reader-badge").textContent = "生成中…";
-  $("report-reader-hint").hidden = true;
-  $("report-abort-btn").hidden = false;
-  $("report-copy-btn").hidden = true;
-  $("report-export-btn").hidden = true;
-  $("report-savenote-btn").hidden = true;
-  $("report-delete-btn").hidden = true;
-  $("report-reasoning-box").hidden = true;
-  $("report-reasoning-pre").textContent = "";
-  $("report-reader-body").textContent = "正在阅读资料并组织报告结构…";
-  $("custom-report-submit").disabled = true;
+  showRunningReport(reqId);
+  syncReportProgressUi();
+  setScanStatus(`正在生成报告「${title}」…`);
 
   try {
     const { report, hint } = await window.kb.generateReport({
       templateKey,
-      customTitle,
+      customTitle: title,
       customPrompt,
       allowedFileIds,
       requestId: reqId,
     });
-    currentReportRequestId = null;
-    cachedReports = await window.kb.listReports();
-    showReport(report, hint || "");
-    setScanStatus(`报告「${report.title}」已生成。`);
-  } catch (err) {
-    currentReportRequestId = null;
-    const msg = String(err?.message ?? err);
-    if (/abort/i.test(msg)) {
-      $("report-reader-badge").textContent = "已停止生成";
-      setScanStatus("已停止生成报告。");
-    } else {
-      $("report-reader-badge").textContent = "生成失败";
-      $("report-reader-body").textContent = `生成失败：${msg}`;
-      setScanStatus(`报告生成失败：${msg}`, true);
+    const wasViewingThis = activeReportRequestId === reqId;
+    const stillSameNotebook = !nbId || getCurrentNotebookId() === nbId;
+    runningReports.delete(reqId);
+    if (stillSameNotebook) {
+      cachedReports = await window.kb.listReports();
+      if (wasViewingThis) {
+        showReport(report, hint || "");
+      } else {
+        renderReportHistory();
+      }
     }
-    $("report-abort-btn").hidden = true;
+    const leftCount = getRunningJobs(false).length;
+    const nbTag = !stillSameNotebook && nbName ? `（${nbName}）` : "";
+    setScanStatus(leftCount ? `报告「${report.title}」${nbTag}已生成（另有 ${leftCount} 份生成中）。` : `报告「${report.title}」${nbTag}已生成。`);
+  } catch (err) {
+    const msg = String(err?.message ?? err);
+    const stillSameNotebook = !nbId || getCurrentNotebookId() === nbId;
+    if (/abort/i.test(msg)) {
+      job.status = "aborted";
+      setScanStatus(`已停止生成报告「${title}」。`);
+      if (stillSameNotebook && activeReportRequestId === reqId) showRunningReport(reqId);
+      setTimeout(() => {
+        if (runningReports.get(reqId)?.status === "aborted") {
+          runningReports.delete(reqId);
+          if (activeReportRequestId === reqId) {
+            activeReportRequestId = null;
+            if (!nbId || getCurrentNotebookId() === nbId) showReport(cachedReports[0] ?? null);
+          }
+          renderReportHistory();
+          syncReportProgressUi();
+        }
+      }, 2500);
+    } else {
+      job.status = "error";
+      job.error = msg;
+      setScanStatus(`报告「${title}」生成失败：${msg}`, true);
+      if (stillSameNotebook && activeReportRequestId === reqId) showRunningReport(reqId);
+    }
   } finally {
-    $("custom-report-submit").disabled = false;
     renderReportPresets();
     renderSuggestedFormats();
+    renderReportHistory();
+    syncReportProgressUi();
   }
 }
 
 window.kb.onReportToken((payload) => {
-  if (!payload || payload.requestId !== currentReportRequestId) return;
-  streamingReportRaw += payload.token ?? "";
-  renderAnswer($("report-reader-body"), streamingReportRaw, new Map());
+  if (!payload || !payload.requestId) return;
+  const job = runningReports.get(payload.requestId);
+  if (!job || job.status !== "running") return;
+  job.raw += payload.token ?? "";
+  if (activeReportRequestId === payload.requestId) {
+    scheduleStreamingReportRender(payload.requestId);
+  }
+  scheduleReportProgressRefresh();
 });
 
 window.kb.onReportReasoning((payload) => {
-  if (!payload || payload.requestId !== currentReportRequestId) return;
-  $("report-reasoning-box").hidden = false;
-  $("report-reasoning-pre").textContent += payload.token ?? "";
+  if (!payload || !payload.requestId) return;
+  const job = runningReports.get(payload.requestId);
+  if (!job || job.status !== "running") return;
+  job.reasoning += payload.token ?? "";
+  if (activeReportRequestId === payload.requestId) {
+    scheduleStreamingReportRender(payload.requestId);
+  }
+  scheduleReportProgressRefresh();
 });
 
 $("report-abort-btn")?.addEventListener("click", () => {
-  if (currentReportRequestId) window.kb.abortReport(currentReportRequestId).catch(() => {});
+  if (activeReportRequestId) window.kb.abortReport(activeReportRequestId).catch(() => {});
+});
+
+$("report-dismiss-btn")?.addEventListener("click", () => {
+  if (!activeReportRequestId) return;
+  runningReports.delete(activeReportRequestId);
+  activeReportRequestId = null;
+  showReport(cachedReports[0] ?? null);
+  renderReportHistory();
+  syncReportProgressUi();
+});
+
+$("report-retry-btn")?.addEventListener("click", () => {
+  if (!activeReportRequestId) return;
+  const job = runningReports.get(activeReportRequestId);
+  if (!job) return;
+  runningReports.delete(activeReportRequestId);
+  activeReportRequestId = null;
+  startReportGeneration({
+    templateKey: job.templateKey,
+    customTitle: job.title,
+    customPrompt: job.customPrompt,
+    allowedFileIds: job.allowedFileIds,
+  });
 });
 
 $("custom-report-submit")?.addEventListener("click", () => {

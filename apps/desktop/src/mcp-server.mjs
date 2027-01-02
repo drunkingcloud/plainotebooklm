@@ -112,7 +112,8 @@ function compactAskResult(result, notebookName) {
 
   let answer = String(result.answer ?? "（模型未返回内容）");
   if (remap.size > 0) {
-    answer = answer.replace(/\[((?:\s*N?\d+\s*[,，、]?)+)\]/g, (full, inner) => {
+    answer = answer.replace(/\[((?:\s*N?\d+\s*[,，、]?)+)\]|【((?:\s*\d+\s*[,，、]?)+)】/g, (full, innerA, innerB) => {
+      const inner = innerA ?? innerB ?? "";
       const nums = [...inner.matchAll(/\d+/g)].map((m) => Number(m[0]));
       if (!nums.length || !nums.some((n) => remap.has(n))) return full;
       const mapped = nums.map((n) => remap.get(n) ?? n);

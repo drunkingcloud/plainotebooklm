@@ -262,7 +262,7 @@ async function main() {
 // 显式传入 --extended 时额外开放深读工具（grep_text / read_segment）；
 // 显式传入 --admin 时额外注册运维管理与桌面端 Live Bridge 控制工具。
 async function serveMcp(kb, deps, tools, { admin = false, extended = false, notebookId = "default", notebookName = "default" } = {}) {
-  const server = new McpServer({ name: "plainotebooklm", version: "0.3.1" });
+  const server = new McpServer({ name: "plainotebooklm", version: "0.4.0" });
   const run = (name) => async (toolArgs) => tools.call(name, toolArgs ?? {});
   server.registerTool("list_sources", {
     description: "列出当前知识库中可检索的来源文件（相对路径、字符数、是否 AI 笔记、摘要）。",

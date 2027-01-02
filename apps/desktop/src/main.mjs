@@ -17,6 +17,13 @@ import { createUpdater } from "./updater.mjs";
 import { createLiveBridge } from "./bridge.mjs";
 import { createDesktopMcpServer, generateMcpToken } from "./mcp-server.mjs";
 
+// 单实例锁：防止重复启动（含外部工具/Agent 误拉起第二个桌面进程）争抢同一 userData 与 SQLite 导致原窗口白屏。
+const gotSingleInstanceLock =
+  process.env.PLAINOTEBOOKLM_ALLOW_MULTI_INSTANCE === "1" || app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  app.quit();
+}
+
 // core 定位：开发期用仓库内 packages/core；打包后 core 经 extraResources 放在 resources/core。
 // .ts 靠 Node 24 type stripping 直接运行（core 只用 erasable 语法）。
 const coreEntry = app.isPackaged
@@ -1216,6 +1223,11 @@ function registerIpc() {
     config.activeNotebookId = nb.id;
     config.notebookPath = nb.rootPath;
     saveConfig();
+    if (nb.rootPath && existsSync(nb.rootPath) && kb.hasOutdatedChunkerFiles(nb.id)) {
+      scanCurrent()
+        .then(() => win?.webContents.send("sources:updated", { notebookId: nb.id }))
+        .catch((err) => pushRuntimeLog("warn", "scan", `切换笔记本自动升级索引失败: ${err?.message ?? err}`));
+    }
     return { ...nb, managed: isManagedPath(nb.rootPath) };
   });
   ipcMain.handle("notebooks:rename", (_e, id, newName) => {
@@ -1240,6 +1252,13 @@ function registerIpc() {
   });
   ipcMain.handle("notebooks:delete", (_e, id, removeManagedFiles = false) => {
     const targetId = String(id ?? "");
+    bgInsightsAbort?.abort();
+    for (const [reqId, entry] of activeReports.entries()) {
+      if (entry.notebookId === targetId) {
+        entry.controller.abort();
+        activeReports.delete(reqId);
+      }
+    }
     const deleted = kb.deleteNotebook(targetId);
     if (!deleted) return { deleted: false };
     if (removeManagedFiles && isManagedPath(deleted.rootPath)) {
@@ -1316,7 +1335,7 @@ function registerIpc() {
   ipcMain.handle("reports:get", (_e, id) => kb.getReport(Number(id)));
   ipcMain.handle("reports:delete", (_e, id) => ({ deleted: kb.deleteReport(Number(id)) }));
   ipcMain.handle("reports:abort", (_e, requestId) => {
-    activeReports.get(requestId)?.abort();
+    activeReports.get(requestId)?.controller.abort();
     return { aborted: true };
   });
   ipcMain.handle("reports:suggestFormats", async (_e, allowedFileIds) => {
@@ -1367,37 +1386,60 @@ function registerIpc() {
       throw new Error("请先在左侧勾选至少一个来源文件后再生成报告。");
     }
     const controller = new AbortController();
-    if (requestId) activeReports.set(requestId, controller);
+    if (requestId) activeReports.set(requestId, { controller, notebookId: targetId });
     try {
       const deps = modelDeps();
       const scope = { notebookId: targetId, allowedFileIds: ids };
       const plan = planChatMode(scope, false);
-      const ctx = buildReportContext({
+      let ctx = buildReportContext({
         kb,
         scope,
         fullReadFiles: plan.fullReadFiles,
         budgetTokens: plan.threshold || 48000,
       });
-      const messages = buildReportMessages({
-        templateKey,
-        customTitle,
-        customPrompt,
-        contextText: ctx.contextText,
-        notebookName: targetName,
-      });
       const profile = { baseUrl: deps.chatBaseUrl, model: config.chatModel, secretRef: "main" };
       let lastUsage = null;
-      const content = await streamChat(
-        profile,
-        deps.resolveSecret,
-        messages,
-        (token) => event.sender.send("report:token", { requestId, token }),
-        {
-          signal: controller.signal,
-          onReasoning: (token) => event.sender.send("report:reasoning", { requestId, token }),
-          onUsage: (u) => { lastUsage = u; },
-        },
-      );
+      const runStream = (reportCtx) => {
+        const messages = buildReportMessages({
+          templateKey,
+          customTitle,
+          customPrompt,
+          contextText: reportCtx.contextText,
+          notebookName: targetName,
+        });
+        return streamChat(
+          profile,
+          deps.resolveSecret,
+          messages,
+          (token) => event.sender.send("report:token", { requestId, token }),
+          {
+            signal: controller.signal,
+            onReasoning: (token) => event.sender.send("report:reasoning", { requestId, token }),
+            onUsage: (u) => { lastUsage = u; },
+          },
+        );
+      };
+      let content;
+      try {
+        content = await runStream(ctx);
+      } catch (err) {
+        if (err?.isContextOverflow && ctx.mode === "full-read") {
+          pushRuntimeLog("warn", "reports", `全文直读报告触发上下文超限，已自动降级为地图/采样模式：${err.message}`);
+          ctx = buildReportContext({
+            kb,
+            scope,
+            fullReadFiles: null,
+            budgetTokens: plan.threshold || 48000,
+          });
+          ctx.hint = `全文超出模型实际窗口，已自动降级：${ctx.hint || "地图/均匀采样模式"}`;
+          content = await runStream(ctx);
+        } else {
+          throw err;
+        }
+      }
+      if (!kb.getNotebook(targetId)) {
+        throw new Error("目标笔记本已被删除，已取消保存报告。");
+      }
       const allCitations = ctx.registry.all();
       const citedNumbers = parseCitationNumbers(content, allCitations.length);
       const cited = allCitations.filter((c) => citedNumbers.includes(c.displayNo));
@@ -1537,7 +1579,15 @@ function registerIpc() {
   });
 }
 
-app.whenReady().then(async () => {
+if (gotSingleInstanceLock) {
+  app.on("second-instance", () => {
+    if (!win || win.isDestroyed()) return;
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  });
+
+  app.whenReady().then(async () => {
   loadConfig();
   await applyProxyConfig(config.proxyMode, config.proxyUrl, config);
   kb = new KnowledgeBase(dbPath());
@@ -1565,6 +1615,12 @@ app.whenReady().then(async () => {
       pushRuntimeLog(level >= 3 ? "error" : "warn", "renderer", `${message} (${sourceId}:${line})`);
     }
   });
+  win.webContents.on("render-process-gone", (_e, details) => {
+    logError("渲染进程异常退出", new Error(`${details.reason} (exitCode=${details.exitCode})`));
+    if (details.reason !== "clean-exit" && win && !win.isDestroyed()) {
+      win.loadFile(join(import.meta.dirname, "renderer", "index.html"));
+    }
+  });
   win.webContents.setWindowOpenHandler(({ url }) => {
     if (/^https?:\/\//.test(url)) shell.openExternal(url);
     return { action: "deny" };
@@ -1573,7 +1629,8 @@ app.whenReady().then(async () => {
     if (!url.startsWith("file://")) e.preventDefault();
   });
   win.loadFile(join(import.meta.dirname, "renderer", "index.html"));
-  if (config.notebookPath && existsSync(config.notebookPath)) {
+  const initScanPath = activeNotebookPath();
+  if (initScanPath && existsSync(initScanPath)) {
     win.webContents.once("did-finish-load", () => {
       scanCurrent().catch((err) => win?.webContents.send("scan:error", String(err.message ?? err)));
     });
@@ -1664,16 +1721,25 @@ app.whenReady().then(async () => {
       console.info(`[mcp] Streamable HTTP listening on ${st.endpoint}`);
     }).catch((err) => logError("桌面端 MCP 服务启动失败", err));
   }
-});
+  });
+}
+
+function abortAllActiveTasks() {
+  bgInsightsAbort?.abort();
+  for (const ctrl of activeChats.values()) ctrl.abort();
+  activeChats.clear();
+  for (const entry of activeReports.values()) entry.controller.abort();
+  activeReports.clear();
+}
 
 app.on("before-quit", () => {
-  bgInsightsAbort?.abort();
+  abortAllActiveTasks();
   mcpServer?.stop().catch(() => {});
   bridge?.close().catch(() => {});
 });
 
 app.on("window-all-closed", () => {
-  bgInsightsAbort?.abort();
+  abortAllActiveTasks();
   mcpServer?.stop().catch(() => {});
   bridge?.close().catch(() => {});
   kb?.close();

@@ -61,6 +61,7 @@
     </header>
 
     <p id="scan-status" class="scan-status"></p>
+    <div id="report-jobs-bar" class="report-jobs-bar" hidden></div>
 
     <div class="source-toolbar">
       <h2>来源 <span id="source-count" class="count-chip">0</span></h2>
@@ -182,7 +183,7 @@
       </details>
 
       <div class="report-history-bar">
-        <div class="report-section-label">已生成报告</div>
+        <div class="report-section-label">报告列表（进行中与已保存）</div>
         <div id="report-history-list" class="report-history-list"></div>
       </div>
 
@@ -194,6 +195,8 @@
           </div>
           <div class="report-reader-actions">
             <button type="button" id="report-abort-btn" class="mini-btn danger-btn" hidden>停止生成</button>
+            <button type="button" id="report-retry-btn" class="mini-btn" hidden>重试</button>
+            <button type="button" id="report-dismiss-btn" class="mini-btn" hidden>关闭</button>
             <button type="button" id="report-copy-btn" class="mini-btn">复制</button>
             <button type="button" id="report-export-btn" class="mini-btn">导出 .md</button>
             <button type="button" id="report-savenote-btn" class="mini-btn">存为笔记</button>
@@ -205,7 +208,7 @@
           <summary>思考过程</summary>
           <pre id="report-reasoning-pre"></pre>
         </details>
-        <div id="report-reader-body" class="msg-body"></div>
+        <div id="report-reader-body" class="report-markdown"></div>
       </article>
     </div>
   </section>

@@ -67,7 +67,7 @@ const mcpServer = createDesktopMcpServer({
         },
       }));
       return {
-        answer: `关于「${question}」：混合检索采用 RRF 融合排序 [20]。`,
+        answer: `关于「${question}」：混合检索采用 RRF 融合排序 [20]，亦可写作全角【20】。`,
         mode: deepMode ? "agentic" : "full-read",
         citedNumbers: [20],
         citations: bigCitations,
@@ -204,6 +204,7 @@ try {
 
     const askRes = await client.callTool({ name: "ask_notebook", arguments: { question: "混合检索怎么排序？" } });
     assert.ok(askRes.content[0].text.includes("RRF 融合排序 [1]"), "ask_notebook 应将跳跃引用 [20] 重排为 [1]");
+    assert.ok(askRes.content[0].text.includes("全角[1]"), "ask_notebook 应同步将全角【20】重排为 [1]");
     assert.ok(askRes.content[0].text.includes("引用来源"));
     assert.equal(askRes.structuredContent?.mode, "full-read");
     assert.deepEqual(askRes.structuredContent?.citedNumbers, [1], "citedNumbers 应紧凑重排为 [1]");
