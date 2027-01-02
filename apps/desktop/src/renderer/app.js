@@ -96,7 +96,9 @@ function renderEmptyState() {
     const secLabel = cachedSections.length > 0 ? `查看章节导览（${cachedSections.length}）` : "生成章节导览";
     actions.push(`<button type="button" class="welcome-action-btn" data-welcome-action="sections">${escapeHtml(secLabel)}</button>`);
     if (checkedFiles.some((f) => !f.summary)) {
-      actions.push('<button type="button" class="welcome-action-btn" data-welcome-action="insights">生成摘要与问题</button>');
+      actions.push('<button type="button" class="welcome-action-btn" data-welcome-action="insights">生成报告与问题建议</button>');
+    } else {
+      actions.push('<button type="button" class="welcome-action-btn" data-welcome-action="reports">打开报告工作室</button>');
     }
   }
 
@@ -162,6 +164,7 @@ function renderEmptyState() {
       if (act === "import") $("import-files")?.click();
       else if (act === "sections") $("gen-sections")?.click();
       else if (act === "insights") $("gen-insights")?.click();
+      else if (act === "reports") switchMainView("reports");
       else if (act === "rescan") $("rescan")?.click();
     });
   });
@@ -419,9 +422,8 @@ async function refreshNotebooks() {
       select.innerHTML = '<option value="">尚未创建笔记本</option>';
     } else {
       select.innerHTML = cachedNotebooks.map((nb) => {
-        const badge = nb.managed ? "" : " [目录]";
         const selected = nb.active ? " selected" : "";
-        return `<option value="${escapeHtml(nb.id)}"${selected}>${escapeHtml(nb.name)}${badge} (${nb.fileCount})</option>`;
+        return `<option value="${escapeHtml(nb.id)}"${selected}>${escapeHtml(nb.name)}</option>`;
       }).join("");
     }
     const manageBtn = $("manage-notebook");
@@ -554,6 +556,7 @@ async function switchNotebookView() {
   await refreshNotebooks();
   await refreshSources();
   await restoreConversation();
+  await refreshReports().catch(() => {});
 }
 
 function reportImportResult(res) {
@@ -612,9 +615,31 @@ $("manage-notebook").addEventListener("click", () => {
   $("delete-managed-row").hidden = !active.managed;
   form.removeManagedFiles.checked = true;
   $("manage-notebook-note").textContent = active.managed
-    ? `自由笔记本 · 托管目录：${active.rootPath}`
-    : `关联本地目录：${active.rootPath}（删除笔记本不会删除硬盘原文件）`;
+    ? `自由笔记本 · ${active.fileCount} 篇来源 · 托管目录：${active.rootPath}`
+    : `关联本地目录 · ${active.fileCount} 篇来源 · ${active.rootPath}（删除笔记本不会删除硬盘原文件）`;
   manageNbDialog.showModal();
+});
+$("suggest-notebook-title")?.addEventListener("click", async () => {
+  const active = cachedNotebooks.find((n) => n.active);
+  if (!active) return;
+  const btn = $("suggest-notebook-title");
+  const note = $("manage-notebook-note");
+  btn.disabled = true;
+  btn.textContent = "思考中…";
+  try {
+    const res = await window.kb.suggestNotebookTitle(active.id);
+    if (res?.title) {
+      $("manage-notebook-form").name.value = res.title;
+      note.textContent = res.source === "llm"
+        ? `已综合全部来源生成建议名称「${res.title}」，点击「保存名称」生效。`
+        : `离线建议名称「${res.title}」（未开启云端模型），点击「保存名称」生效。`;
+    }
+  } catch (err) {
+    note.textContent = `建议名称失败：${err.message ?? err}`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "✨ AI 建议名称";
+  }
 });
 $("rename-notebook-submit").addEventListener("click", async (event) => {
   event.preventDefault();
@@ -709,14 +734,336 @@ $("rescan").addEventListener("click", async () => {
 });
 
 $("gen-insights").addEventListener("click", async () => {
-  $("gen-insights").disabled = true;
+  const btn = $("gen-insights");
+  btn.disabled = true;
   setScanStatus("正在生成摘要与建议问题…");
   try {
-    const { generated } = await window.kb.generateInsights();
-    setScanStatus(generated ? `已为 ${generated} 个来源生成摘要。` : "所有来源已有摘要。");
+    const { generated, renamed } = await window.kb.generateInsights();
+    const parts = [];
+    if (generated) parts.push(`已为 ${generated} 个来源生成摘要与推荐问题`);
+    if (renamed) parts.push(`已自动命名为「${renamed}」`);
+    setScanStatus(parts.length ? `${parts.join("，")}。` : "所有来源已有摘要，已为你打开报告工作室。");
+    await refreshNotebooks();
     await refreshSources();
+    if (!generated) switchMainView("reports");
   } catch (err) { setScanStatus(String(err.message ?? err), true); }
-  $("gen-insights").disabled = false;
+  btn.disabled = false;
+});
+
+// ---- 主视图切换（对话 | 报告）与报告工作室 ----
+let activeMainView = "chat";
+let cachedReports = [];
+let selectedReportId = null;
+let currentReportRequestId = null;
+let streamingReportRaw = "";
+
+function switchMainView(viewName) {
+  activeMainView = viewName === "reports" ? "reports" : "chat";
+  const isReports = activeMainView === "reports";
+  const chatScroll = $("chat-scroll");
+  const composerWrap = document.querySelector(".composer-wrap");
+  const reportsView = $("reports-view");
+  const headerActions = document.querySelector(".header-actions");
+  if (chatScroll) chatScroll.hidden = isReports;
+  if (composerWrap) composerWrap.hidden = isReports;
+  if (reportsView) reportsView.hidden = !isReports;
+  if (headerActions) headerActions.hidden = isReports;
+  document.querySelectorAll("[data-main-view]").forEach((btn) => {
+    const active = btn.dataset.mainView === activeMainView;
+    btn.classList.toggle("is-active", active);
+    btn.setAttribute("aria-selected", String(active));
+  });
+  if (isReports) {
+    renderReportPresets();
+    refreshReports().catch(() => {});
+  }
+}
+
+document.querySelectorAll("[data-main-view]").forEach((btn) => {
+  btn.addEventListener("click", () => switchMainView(btn.dataset.mainView));
+});
+
+const DEFAULT_REPORT_PRESETS = [
+  { key: "briefing", name: "简报文档", shortDesc: "执行摘要、核心主题与关键发现速览" },
+  { key: "study-guide", name: "学习指南", shortDesc: "核心概念术语表、自测问答与深度思考题" },
+  { key: "faq", name: "常见问题", shortDesc: "提炼 6–10 个高频核心问题与源锚定解答" },
+  { key: "timeline", name: "脉络与实体", shortDesc: "按时间/阶段梳理演进脉络与核心实体清单" },
+];
+
+let reportPresets = DEFAULT_REPORT_PRESETS;
+let suggestedFormats = [];
+
+function renderReportPresets() {
+  const grid = $("report-presets-grid");
+  if (!grid) return;
+  grid.textContent = "";
+  for (const tpl of reportPresets) {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "report-preset-card";
+    card.disabled = Boolean(currentReportRequestId);
+    const title = document.createElement("span");
+    title.className = "report-preset-title";
+    title.textContent = tpl.name;
+    const desc = document.createElement("span");
+    desc.className = "report-preset-desc";
+    desc.textContent = tpl.shortDesc;
+    card.append(title, desc);
+    card.addEventListener("click", () => startReportGeneration({ templateKey: tpl.key, customTitle: tpl.name }));
+    grid.appendChild(card);
+  }
+}
+
+function renderSuggestedFormats() {
+  const wrap = $("report-suggested-wrap");
+  const grid = $("report-suggested-grid");
+  if (!wrap || !grid) return;
+  if (!suggestedFormats.length) {
+    wrap.hidden = true;
+    return;
+  }
+  wrap.hidden = false;
+  grid.textContent = "";
+  for (const fmt of suggestedFormats) {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "report-preset-card";
+    card.disabled = Boolean(currentReportRequestId);
+    const title = document.createElement("span");
+    title.className = "report-preset-title";
+    title.textContent = `✨ ${fmt.title}`;
+    const desc = document.createElement("span");
+    desc.className = "report-preset-desc";
+    desc.textContent = fmt.description;
+    card.append(title, desc);
+    card.addEventListener("click", () =>
+      startReportGeneration({ templateKey: "suggested", customTitle: fmt.title, customPrompt: fmt.prompt }));
+    grid.appendChild(card);
+  }
+}
+
+function renderReportHistory() {
+  const box = $("report-history-list");
+  if (!box) return;
+  box.textContent = "";
+  if (!cachedReports.length) {
+    const empty = document.createElement("span");
+    empty.className = "muted";
+    empty.textContent = "尚无已保存报告，点击上方模板即可生成。";
+    box.appendChild(empty);
+    return;
+  }
+  for (const rep of cachedReports) {
+    const chip = document.createElement("button");
+    chip.type = "button";
+    chip.className = `report-history-chip${rep.id === selectedReportId ? " is-active" : ""}`;
+    chip.textContent = rep.title || "未命名报告";
+    chip.addEventListener("click", () => showReport(rep));
+    box.appendChild(chip);
+  }
+}
+
+const REPORT_MODE_LABELS = {
+  "full-read": "全文直读",
+  "book-map": "全书地图 + 代表原文",
+  sampled: "均匀采样",
+};
+
+function showReport(report, hint = "") {
+  const reader = $("report-reader");
+  if (!reader) return;
+  if (!report) {
+    reader.hidden = true;
+    selectedReportId = null;
+    return;
+  }
+  selectedReportId = report.id;
+  reader.hidden = false;
+  $("report-reader-title").textContent = report.title || "资料报告";
+  const modeText = REPORT_MODE_LABELS[report.mode] || report.mode || "";
+  const timeText = report.createdAt ? String(report.createdAt).slice(0, 16).replace("T", " ") : "";
+  $("report-reader-badge").textContent = [modeText, timeText].filter(Boolean).join(" · ");
+  const hintEl = $("report-reader-hint");
+  if (hintEl) {
+    hintEl.textContent = hint || "";
+    hintEl.hidden = !hint;
+  }
+  $("report-abort-btn").hidden = true;
+  $("report-copy-btn").hidden = false;
+  $("report-export-btn").hidden = false;
+  $("report-savenote-btn").hidden = false;
+  $("report-delete-btn").hidden = false;
+  $("report-reasoning-box").hidden = true;
+  $("report-reasoning-pre").textContent = "";
+  const map = new Map((report.citations ?? []).map((c) => [c.displayNo, c.locator]));
+  renderAnswer($("report-reader-body"), report.content || "", map);
+  renderReportHistory();
+}
+
+async function refreshReports() {
+  try {
+    const tpls = await window.kb.listReportTemplates();
+    if (Array.isArray(tpls) && tpls.length) reportPresets = tpls;
+  } catch { /* fallback */ }
+  renderReportPresets();
+  cachedReports = await window.kb.listReports();
+  const existing = cachedReports.find((r) => r.id === selectedReportId) ?? cachedReports[0] ?? null;
+  if (!currentReportRequestId) {
+    showReport(existing);
+  }
+  renderReportHistory();
+}
+
+async function startReportGeneration({ templateKey, customTitle = "", customPrompt = "" }) {
+  if (currentReportRequestId) return;
+  const allowedFileIds = getCheckedFileIds();
+  if (!allowedFileIds.length) {
+    setScanStatus("请先在左侧勾选至少一个来源文件后再生成报告。", true);
+    return;
+  }
+  switchMainView("reports");
+  const reqId = `rep-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  currentReportRequestId = reqId;
+  streamingReportRaw = "";
+  renderReportPresets();
+  renderSuggestedFormats();
+
+  const reader = $("report-reader");
+  reader.hidden = false;
+  $("report-reader-title").textContent = `${customTitle || "正在生成报告"}…`;
+  $("report-reader-badge").textContent = "生成中…";
+  $("report-reader-hint").hidden = true;
+  $("report-abort-btn").hidden = false;
+  $("report-copy-btn").hidden = true;
+  $("report-export-btn").hidden = true;
+  $("report-savenote-btn").hidden = true;
+  $("report-delete-btn").hidden = true;
+  $("report-reasoning-box").hidden = true;
+  $("report-reasoning-pre").textContent = "";
+  $("report-reader-body").textContent = "正在阅读资料并组织报告结构…";
+  $("custom-report-submit").disabled = true;
+
+  try {
+    const { report, hint } = await window.kb.generateReport({
+      templateKey,
+      customTitle,
+      customPrompt,
+      allowedFileIds,
+      requestId: reqId,
+    });
+    currentReportRequestId = null;
+    cachedReports = await window.kb.listReports();
+    showReport(report, hint || "");
+    setScanStatus(`报告「${report.title}」已生成。`);
+  } catch (err) {
+    currentReportRequestId = null;
+    const msg = String(err?.message ?? err);
+    if (/abort/i.test(msg)) {
+      $("report-reader-badge").textContent = "已停止生成";
+      setScanStatus("已停止生成报告。");
+    } else {
+      $("report-reader-badge").textContent = "生成失败";
+      $("report-reader-body").textContent = `生成失败：${msg}`;
+      setScanStatus(`报告生成失败：${msg}`, true);
+    }
+    $("report-abort-btn").hidden = true;
+  } finally {
+    $("custom-report-submit").disabled = false;
+    renderReportPresets();
+    renderSuggestedFormats();
+  }
+}
+
+window.kb.onReportToken((payload) => {
+  if (!payload || payload.requestId !== currentReportRequestId) return;
+  streamingReportRaw += payload.token ?? "";
+  renderAnswer($("report-reader-body"), streamingReportRaw, new Map());
+});
+
+window.kb.onReportReasoning((payload) => {
+  if (!payload || payload.requestId !== currentReportRequestId) return;
+  $("report-reasoning-box").hidden = false;
+  $("report-reasoning-pre").textContent += payload.token ?? "";
+});
+
+$("report-abort-btn")?.addEventListener("click", () => {
+  if (currentReportRequestId) window.kb.abortReport(currentReportRequestId).catch(() => {});
+});
+
+$("custom-report-submit")?.addEventListener("click", () => {
+  const title = $("custom-report-title")?.value.trim() || "自定义报告";
+  const prompt = $("custom-report-prompt")?.value.trim() || "";
+  if (!prompt) {
+    $("report-status-line").textContent = "请先填写报告要求。";
+    return;
+  }
+  $("report-status-line").textContent = "";
+  startReportGeneration({ templateKey: "custom", customTitle: title, customPrompt: prompt });
+});
+
+$("suggest-report-formats")?.addEventListener("click", async () => {
+  const btn = $("suggest-report-formats");
+  btn.disabled = true;
+  btn.textContent = "分析资料中…";
+  try {
+    const res = await window.kb.suggestReportFormats(getCheckedFileIds());
+    suggestedFormats = res?.formats ?? [];
+    renderSuggestedFormats();
+    if (!suggestedFormats.length) setScanStatus("未生成推荐格式，可直接使用预设或自定义报告。");
+  } catch (err) {
+    setScanStatus(`推荐格式失败：${err.message ?? err}`, true);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "✨ 智能推荐格式";
+  }
+});
+
+$("refresh-insights-btn")?.addEventListener("click", () => $("gen-insights")?.click());
+
+$("report-copy-btn")?.addEventListener("click", async () => {
+  const rep = cachedReports.find((r) => r.id === selectedReportId);
+  if (!rep) return;
+  try {
+    await navigator.clipboard.writeText(rep.content);
+    const btn = $("report-copy-btn");
+    btn.textContent = "已复制";
+    setTimeout(() => { btn.textContent = "复制"; }, 1200);
+  } catch { /* ignore */ }
+});
+
+$("report-export-btn")?.addEventListener("click", async () => {
+  if (!selectedReportId) return;
+  try {
+    const res = await window.kb.exportReport(selectedReportId);
+    if (res?.exported) setScanStatus(`已导出到 ${res.filePath}`);
+  } catch (err) { setScanStatus(`导出失败：${err.message ?? err}`, true); }
+});
+
+$("report-savenote-btn")?.addEventListener("click", async () => {
+  if (!selectedReportId) return;
+  try {
+    const res = await window.kb.saveReportAsNote(selectedReportId);
+    setScanStatus(`已存为笔记 ${res.relPath}（默认不勾选）`);
+    await refreshSources();
+  } catch (err) { setScanStatus(`存为笔记失败：${err.message ?? err}`, true); }
+});
+
+$("report-delete-btn")?.addEventListener("click", async () => {
+  if (!selectedReportId) return;
+  const rep = cachedReports.find((r) => r.id === selectedReportId);
+  if (!confirm(`确定删除报告「${rep?.title || "未命名报告"}」吗？`)) return;
+  await window.kb.deleteReport(selectedReportId);
+  selectedReportId = null;
+  await refreshReports();
+  setScanStatus("已删除报告。");
+});
+
+window.kb.onSourcesUpdated(() => {
+  refreshSources().catch(() => {});
+});
+
+window.kb.onNotebooksUpdated(() => {
+  refreshNotebooks().catch(() => {});
 });
 
 let cachedSections = [];
@@ -1327,6 +1674,7 @@ $("open-settings").addEventListener("click", async () => {
   $("clear-embed-key-row").hidden = !config.hasEmbedKey;
   $("clear-rerank-key-row").hidden = !config.hasRerankKey;
   form.cloudConsent.checked = config.cloudConsent;
+  if (form.autoGenerateInsights) form.autoGenerateInsights.checked = config.autoGenerateInsights !== false;
   form.autoCheckUpdates.checked = config.autoCheckUpdates !== false;
   form.aliasesText.value = config.aliasesText ?? "";
   if (form.mcpEnabled) form.mcpEnabled.checked = config.mcpEnabled !== false;
@@ -1389,6 +1737,7 @@ $("save-settings").addEventListener("click", async (event) => {
   const nextOutputReserveTokens = Math.max(1024, Number(form.outputReserveTokens.value) || 8192);
   const nextFullReadMaxTokens = Math.max(0, Number(form.fullReadMaxTokens.value) || 0);
   const nextCloudConsent = form.cloudConsent.checked;
+  const nextAutoGenerateInsights = form.autoGenerateInsights ? form.autoGenerateInsights.checked : true;
   const nextAutoCheckUpdates = form.autoCheckUpdates.checked;
   const nextMcpEnabled = form.mcpEnabled ? form.mcpEnabled.checked : true;
   const nextMcpPort = Math.min(65535, Math.max(1024, Number(form.mcpPort?.value) || 18770));
@@ -1408,6 +1757,7 @@ $("save-settings").addEventListener("click", async (event) => {
     outputReserveTokens: nextOutputReserveTokens,
     fullReadMaxTokens: nextFullReadMaxTokens,
     cloudConsent: nextCloudConsent,
+    autoGenerateInsights: nextAutoGenerateInsights,
     autoCheckUpdates: nextAutoCheckUpdates,
     aliasesText: form.aliasesText.value,
     mcpEnabled: nextMcpEnabled,

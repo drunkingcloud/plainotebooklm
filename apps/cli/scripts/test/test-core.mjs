@@ -15,6 +15,7 @@ import {
   parseAliasGroups, formatAliasGroups,
   buildVirtualSegments, buildBookMap, planSegmentedRead,
   setFetchImpl, getFetchImpl, isContextLengthError,
+  isPlainChapterHeading, REPORT_TEMPLATES, buildReportContext, buildReportMessages, fallbackNotebookTitle,
 } from "../../../../packages/core/src/index.ts";
 
 const DIM = 256;
@@ -900,4 +901,65 @@ assert.equal(isContextLengthError(500, "internal server error"), false);
 
 segKb.close();
 
-console.log("全部测试通过: FTS5 / 同意门禁 / .kbignore / GBK / 增量 / chunker 行号与章切 / 4 工具 / scope 隔离 / 三模式路由 / 全文前缀缓存 / 分段精读与批量地图 / 代理注入 / 对话持久化 / 回归用例 / 位置分桶 / 虚拟锚点 / agent 多轮与降级");
+// ---- 回归：纯文本章节识别扩展（「第七部分」「第三讲」）、相关度排序、报告模式与多文档命名 ----
+{
+  assert.equal(isPlainChapterHeading("第七部分：荒野漂泊摩西十诫"), true, "应识别「第X部分」章节标题");
+  assert.equal(isPlainChapterHeading("第三讲：存在与时间导论"), true, "应识别「第X讲」章节标题");
+  assert.equal(isPlainChapterHeading("第二编 近代史纲要"), true, "应识别「第X编」章节标题");
+
+  // 多文档兜底命名
+  assert.equal(fallbackNotebookTitle(["圣经的故事.txt"]), "圣经的故事");
+  assert.equal(fallbackNotebookTitle(["架构设计_v1.md", "架构设计_v2.md"]), "架构设计");
+  assert.equal(fallbackNotebookTitle(["架构设计.md", "性能压测.txt", "会议纪要.md"]), "架构设计 等 3 篇");
+
+  // 报告表 CRUD、级联删除、自动命名标记、三级报告上下文构建
+  const repKb = new KnowledgeBase(":memory:");
+  repKb.upsertNotebook("rep-nb", "未命名笔记本", "/tmp/rep");
+  repKb.setNotebookAutoNamed("rep-nb", true);
+  assert.equal(repKb.getNotebook("rep-nb")?.isAutoNamed, true);
+  const autoRenamed = repKb.autoRenameNotebook("rep-nb", "架构与压测研究");
+  assert.equal(autoRenamed, "架构与压测研究");
+  assert.equal(repKb.getNotebook("rep-nb")?.isAutoNamed, false);
+
+  const sampleDoc = "第七部分：荒野漂泊摩西十诫\n\n摩西在西奈山领受十诫石板。\n\n第八部分：应许之地\n\n约书亚带领众人渡过约旦河。\n";
+  const docChunks = chunkText(sampleDoc);
+  assert.ok(docChunks.some((c) => c.heading.includes("第七部分")), "chunkText 应对「第七部分」写入 heading");
+  repKb.indexFile("rep-nb", "故事.txt", "sha-story", "utf-8", docChunks);
+
+  // sortBy: "relevance" 验证（高分结果排第 1，不按行号打乱）
+  const relRes = await hybridSearchDetailed(
+    {
+      kb: repKb,
+      embeddingProfileId: "none",
+      rerank: async (_q, docs) => docs.map((d, index) => ({ index, score: d.includes("约旦河") ? 0.99 : 0.12 })),
+    },
+    { notebookId: "rep-nb" },
+    "约旦河 摩西",
+    { topK: 4, sortBy: "relevance" },
+  );
+  assert.ok(relRes.locators.length >= 2);
+  assert.ok(relRes.locators[0].text.includes("约旦河"), "sortBy=relevance 时高分命中应排在第 1 条");
+
+  // 报告上下文（sampled 兜底）与持久化 CRUD
+  const ctx = buildReportContext({ kb: repKb, scope: { notebookId: "rep-nb" }, fullReadFiles: null, budgetTokens: 16000 });
+  assert.equal(ctx.mode, "sampled");
+  assert.ok(ctx.registry.all().length >= 1);
+  const msgs = buildReportMessages({ templateKey: REPORT_TEMPLATES[0].key, contextText: ctx.contextText, notebookName: "架构与压测研究" });
+  assert.equal(msgs.length, 4);
+
+  const savedRep = repKb.createReport({
+    notebookId: "rep-nb",
+    templateKey: "briefing",
+    title: "简报文档",
+    content: "# 简报\n\n摩西在西奈山领受十诫 [1]。",
+    citations: ctx.registry.all().slice(0, 1),
+    mode: ctx.mode,
+  });
+  assert.equal(repKb.listReports("rep-nb").length, 1);
+  assert.equal(repKb.getReport(savedRep.id)?.title, "简报文档");
+  repKb.deleteNotebook("rep-nb");
+  assert.equal(repKb.getReport(savedRep.id), null, "删除笔记本应级联清理 reports");
+  repKb.close();
+}
+
+console.log("全部测试通过: FTS5 / 同意门禁 / .kbignore / GBK / 增量 / chunker 行号与章切 / 4 工具 / scope 隔离 / 三模式路由 / 全文前缀缓存 / 分段精读与批量地图 / 代理注入 / 对话持久化 / 报告模式与多文档命名 / 相关度排序");

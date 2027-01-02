@@ -31,6 +31,8 @@ const {
   generateInsight, saveAnswerAsNote, KnowledgeTools, runAgenticChat,
   generateSectionSummaries, parseAliasGroups, formatAliasGroups,
   setFetchImpl, coreFetch,
+  REPORT_TEMPLATES, getReportTemplate, buildReportContext, buildReportMessages,
+  suggestReportFormats, suggestNotebookTitle, fallbackNotebookTitle, saveReportAsNote,
 } = await import(pathToFileURL(coreEntry).href);
 
 const DEFAULT_CONFIG = {
@@ -57,6 +59,7 @@ const DEFAULT_CONFIG = {
   proxyUrl: "",
   cloudConsent: false,
   autoCheckUpdates: true,
+  autoGenerateInsights: true,
   // 桌面端内置 Streamable HTTP MCP 服务
   mcpEnabled: true,
   mcpPort: 18770,
@@ -265,6 +268,8 @@ function saveConfig() {
 }
 
 const activeChats = new Map();
+const activeReports = new Map();
+let bgInsightsAbort = null;
 
 function managedNotebooksDir() {
   return join(app.getPath("userData"), "notebooks");
@@ -304,11 +309,12 @@ function notebookName() {
   return root ? basename(root) : "default";
 }
 
-function ensureManagedNotebook(name = "默认笔记本") {
+function ensureManagedNotebook(name = "未命名笔记本", { autoNamed = false } = {}) {
   const id = `nb-${randomBytes(4).toString("hex")}`;
   const dir = join(managedNotebooksDir(), id);
   mkdirSync(dir, { recursive: true });
-  kb.upsertNotebook(id, name.trim() || "新笔记本", dir);
+  kb.upsertNotebook(id, name.trim() || "未命名笔记本", dir);
+  if (autoNamed) kb.setNotebookAutoNamed(id, true);
   kb.setCloudIndexingConsent(id, config.cloudConsent);
   config.activeNotebookId = id;
   config.notebookPath = dir;
@@ -361,7 +367,7 @@ async function importPathsToActiveNotebook(inputPaths) {
   }
   let targetDir = activeNotebookPath();
   if (!targetDir || !kb.getNotebook(notebookId())) {
-    const created = ensureManagedNotebook("默认笔记本");
+    const created = ensureManagedNotebook("未命名笔记本", { autoNamed: true });
     targetDir = created.rootPath;
   }
   mkdirSync(targetDir, { recursive: true });
@@ -632,6 +638,99 @@ async function fetchModelsFromEndpoint(conn, role) {
   return tryOpenAiModels();
 }
 
+async function tryAutoRenameNotebook(targetId, signal) {
+  const nb = kb.getNotebook(targetId);
+  if (!nb || !nb.isAutoNamed) return null;
+  const nonAiFiles = kb.listFiles({ notebookId: targetId }).filter((f) => !f.isAiNote);
+  if (!nonAiFiles.length) return null;
+  let nextName = "";
+  const canCallLlm = Boolean(config.cloudConsent && config.chatModel && (apiKey || isLocalUrl(config.baseUrl)));
+  if (canCallLlm) {
+    const deps = modelDeps();
+    nextName = await suggestNotebookTitle(
+      { baseUrl: deps.chatBaseUrl, model: config.chatModel, secretRef: "main" },
+      deps.resolveSecret,
+      nonAiFiles.map((f) => ({ relPath: f.relPath, summary: f.summary })),
+      signal,
+    );
+  } else {
+    nextName = fallbackNotebookTitle(nonAiFiles.map((f) => f.relPath));
+  }
+  if (!nextName || signal?.aborted) return null;
+  const renamed = kb.autoRenameNotebook(targetId, nextName);
+  if (renamed) {
+    win?.webContents.send("notebooks:updated", { notebookId: targetId, name: renamed });
+  }
+  return renamed;
+}
+
+function scheduleBackgroundInsightsAndNaming(targetId) {
+  if (!targetId) return;
+  bgInsightsAbort?.abort();
+  const controller = new AbortController();
+  bgInsightsAbort = controller;
+  const { signal } = controller;
+
+  void (async () => {
+    try {
+      const allNonAi = kb.listFiles({ notebookId: targetId }).filter((f) => !f.isAiNote);
+      if (!allNonAi.length || signal.aborted) return;
+
+      const canAutoInsights = Boolean(
+        config.autoGenerateInsights !== false
+        && config.cloudConsent
+        && config.chatModel
+        && (apiKey || isLocalUrl(config.baseUrl)),
+      );
+
+      if (canAutoInsights) {
+        const missing = allNonAi.filter((f) => !f.summary);
+        const batch = missing.slice(0, 8);
+        if (batch.length > 0) {
+          const deps = modelDeps();
+          const profile = { baseUrl: deps.chatBaseUrl, model: config.chatModel, secretRef: "main" };
+          let cursor = 0;
+          let updated = 0;
+          const worker = async () => {
+            while (cursor < batch.length && !signal.aborted) {
+              const file = batch[cursor++];
+              try {
+                const insight = await generateInsight(
+                  profile,
+                  deps.resolveSecret,
+                  file.relPath,
+                  kb.fileTextSample(file.id),
+                );
+                if (signal.aborted) return;
+                kb.setInsight(file.id, insight.summary, insight.suggestedQuestions);
+                updated++;
+                win?.webContents.send("sources:updated", {
+                  notebookId: targetId,
+                  updated,
+                  total: batch.length,
+                  remaining: Math.max(0, missing.length - batch.length),
+                });
+              } catch (err) {
+                pushRuntimeLog("warn", "insights", `后台自动摘要失败 (${file.relPath}): ${err?.message ?? err}`);
+              }
+            }
+          };
+          const concurrency = Math.min(2, batch.length);
+          await Promise.all(Array.from({ length: concurrency }, () => worker()));
+        }
+      }
+
+      if (!signal.aborted) {
+        await tryAutoRenameNotebook(targetId, signal);
+      }
+    } catch (err) {
+      pushRuntimeLog("warn", "insights", `后台自动摘要/命名异常: ${err?.message ?? err}`);
+    } finally {
+      if (bgInsightsAbort === controller) bgInsightsAbort = null;
+    }
+  })();
+}
+
 async function scanCurrent() {
   const rootPath = activeNotebookPath();
   if (!rootPath) throw new Error("尚未选择或创建笔记本");
@@ -640,11 +739,13 @@ async function scanCurrent() {
   kb.upsertNotebook(id, notebookName(), rootPath);
   kb.setCloudIndexingConsent(id, config.cloudConsent);
   try {
-    return await scanNotebook({
+    const res = await scanNotebook({
       kb, notebookId: id, rootPath,
       embed: deps.embed, embeddingProfileId: deps.embeddingProfileId, embeddingIsLocal: deps.isLocal,
       onProgress: (progress) => win?.webContents.send("scan:progress", progress),
     });
+    scheduleBackgroundInsightsAndNaming(id);
+    return res;
   } catch (err) {
     logError("扫描/索引失败", err);
     throw new Error(`${err.message ?? err}（详细日志：${logPath()}）`);
@@ -1089,7 +1190,7 @@ function registerIpc() {
     const mode = opts.mode === "folder" ? "folder" : "managed";
     const rawName = String(opts.name ?? "").trim();
     if (mode === "managed") {
-      return ensureManagedNotebook(rawName || "新笔记本");
+      return ensureManagedNotebook(rawName || "未命名笔记本", { autoNamed: !rawName });
     }
     let folderPath = String(opts.folderPath ?? "").trim();
     if (!folderPath) {
@@ -1111,6 +1212,7 @@ function registerIpc() {
   ipcMain.handle("notebooks:switch", (_e, id) => {
     const nb = kb.getNotebook(String(id ?? ""));
     if (!nb) throw new Error("目标笔记本不存在");
+    bgInsightsAbort?.abort();
     config.activeNotebookId = nb.id;
     config.notebookPath = nb.rootPath;
     saveConfig();
@@ -1119,6 +1221,22 @@ function registerIpc() {
   ipcMain.handle("notebooks:rename", (_e, id, newName) => {
     const name = kb.renameNotebook(String(id ?? ""), String(newName ?? ""));
     return { id: String(id), name };
+  });
+  ipcMain.handle("notebooks:suggestTitle", async (_e, id) => {
+    const targetId = String(id ?? "") || notebookId();
+    const nonAiFiles = kb.listFiles({ notebookId: targetId }).filter((f) => !f.isAiNote);
+    if (!nonAiFiles.length) throw new Error("该笔记本暂无来源文件，无法生成推荐名称。");
+    const canCallLlm = Boolean(config.cloudConsent && config.chatModel && (apiKey || isLocalUrl(config.baseUrl)));
+    if (!canCallLlm) {
+      return { title: fallbackNotebookTitle(nonAiFiles.map((f) => f.relPath)), source: "fallback" };
+    }
+    const deps = modelDeps();
+    const title = await suggestNotebookTitle(
+      { baseUrl: deps.chatBaseUrl, model: config.chatModel, secretRef: "main" },
+      deps.resolveSecret,
+      nonAiFiles.map((f) => ({ relPath: f.relPath, summary: f.summary })),
+    );
+    return { title, source: "llm" };
   });
   ipcMain.handle("notebooks:delete", (_e, id, removeManagedFiles = false) => {
     const targetId = String(id ?? "");
@@ -1177,7 +1295,8 @@ function registerIpc() {
   ipcMain.handle("insights:generate", async () => {
     assertCloudConsent("chat");
     const deps = modelDeps();
-    const files = kb.listFiles({ notebookId: notebookId() }).filter((f) => !f.summary && !f.isAiNote);
+    const targetId = notebookId();
+    const files = kb.listFiles({ notebookId: targetId }).filter((f) => !f.summary && !f.isAiNote);
     let done = 0;
     for (const file of files) {
       const insight = await generateInsight(
@@ -1189,7 +1308,142 @@ function registerIpc() {
       kb.setInsight(file.id, insight.summary, insight.suggestedQuestions);
       done++;
     }
-    return { generated: done };
+    const renamed = await tryAutoRenameNotebook(targetId).catch(() => null);
+    return { generated: done, renamed };
+  });
+  ipcMain.handle("reports:templates", () => REPORT_TEMPLATES);
+  ipcMain.handle("reports:list", () => kb.listReports(notebookId()));
+  ipcMain.handle("reports:get", (_e, id) => kb.getReport(Number(id)));
+  ipcMain.handle("reports:delete", (_e, id) => ({ deleted: kb.deleteReport(Number(id)) }));
+  ipcMain.handle("reports:abort", (_e, requestId) => {
+    activeReports.get(requestId)?.abort();
+    return { aborted: true };
+  });
+  ipcMain.handle("reports:suggestFormats", async (_e, allowedFileIds) => {
+    assertCloudConsent("chat");
+    const targetId = notebookId();
+    const allFiles = kb.listFiles({ notebookId: targetId });
+    const ids = Array.isArray(allowedFileIds) && allowedFileIds.length
+      ? allowedFileIds
+      : allFiles.filter((f) => !f.isAiNote).map((f) => f.id);
+    const scope = { notebookId: targetId, allowedFileIds: ids.length ? ids : allFiles.map((f) => f.id) };
+    const files = kb.listFiles(scope);
+    if (!files.length) throw new Error("请先导入或勾选来源文件。");
+    const summaries = kb.listSectionSummaries(scope);
+    const lines = [
+      `笔记本：${notebookName()}`,
+      "来源文件：",
+      ...files.map((f) => `- ${f.relPath} (${f.charCount} 字符)${f.summary ? `：${f.summary}` : ""}`),
+    ];
+    if (summaries.length) {
+      lines.push("\n章节导览节选：");
+      for (const s of summaries.slice(0, 20)) {
+        lines.push(`- ${s.file}${s.heading ? " > " + s.heading : ""}：${s.summary}`);
+      }
+    } else {
+      lines.push("\n正文抽样：");
+      for (const f of files.slice(0, 4)) {
+        lines.push(`--- ${f.relPath} ---\n${kb.fileTextSample(f.id).slice(0, 1200)}`);
+      }
+    }
+    const deps = modelDeps();
+    const formats = await suggestReportFormats(
+      { baseUrl: deps.chatBaseUrl, model: config.chatModel, secretRef: "main" },
+      deps.resolveSecret,
+      lines.join("\n"),
+    );
+    return { formats };
+  });
+  ipcMain.handle("reports:generate", async (event, payload = {}) => {
+    assertCloudConsent("chat");
+    const { templateKey = "briefing", customTitle = "", customPrompt = "", allowedFileIds, requestId } = payload;
+    const targetId = notebookId();
+    const targetName = notebookName();
+    const allFiles = kb.listFiles({ notebookId: targetId });
+    const ids = Array.isArray(allowedFileIds) && allowedFileIds.length
+      ? allowedFileIds
+      : (allFiles.filter((f) => !f.isAiNote).length ? allFiles.filter((f) => !f.isAiNote) : allFiles).map((f) => f.id);
+    if (!ids.length) {
+      throw new Error("请先在左侧勾选至少一个来源文件后再生成报告。");
+    }
+    const controller = new AbortController();
+    if (requestId) activeReports.set(requestId, controller);
+    try {
+      const deps = modelDeps();
+      const scope = { notebookId: targetId, allowedFileIds: ids };
+      const plan = planChatMode(scope, false);
+      const ctx = buildReportContext({
+        kb,
+        scope,
+        fullReadFiles: plan.fullReadFiles,
+        budgetTokens: plan.threshold || 48000,
+      });
+      const messages = buildReportMessages({
+        templateKey,
+        customTitle,
+        customPrompt,
+        contextText: ctx.contextText,
+        notebookName: targetName,
+      });
+      const profile = { baseUrl: deps.chatBaseUrl, model: config.chatModel, secretRef: "main" };
+      let lastUsage = null;
+      const content = await streamChat(
+        profile,
+        deps.resolveSecret,
+        messages,
+        (token) => event.sender.send("report:token", { requestId, token }),
+        {
+          signal: controller.signal,
+          onReasoning: (token) => event.sender.send("report:reasoning", { requestId, token }),
+          onUsage: (u) => { lastUsage = u; },
+        },
+      );
+      const allCitations = ctx.registry.all();
+      const citedNumbers = parseCitationNumbers(content, allCitations.length);
+      const cited = allCitations.filter((c) => citedNumbers.includes(c.displayNo));
+      const preset = getReportTemplate(templateKey);
+      const title = String(customTitle || "").trim() || preset?.name || "自定义报告";
+      const report = kb.createReport({
+        notebookId: targetId,
+        templateKey,
+        title,
+        prompt: String(customPrompt || "").trim(),
+        content,
+        citations: cited,
+        mode: ctx.mode,
+      });
+      return { report, hint: ctx.hint, usage: lastUsage };
+    } finally {
+      if (requestId) activeReports.delete(requestId);
+    }
+  });
+  ipcMain.handle("reports:export", async (_e, reportId) => {
+    const report = kb.getReport(Number(reportId));
+    if (!report) throw new Error("报告不存在。");
+    const safeName = `${(report.title || "report").replace(/[\\/:*?"<>|]/g, "")}.md`;
+    const picked = await dialog.showSaveDialog(win, {
+      title: "导出报告为 Markdown",
+      defaultPath: safeName,
+      filters: [{ name: "Markdown 文件", extensions: ["md"] }],
+    });
+    if (picked.canceled || !picked.filePath) return { exported: false };
+    const citationLines = (report.citations ?? []).map(({ displayNo, locator }) =>
+      `- [${displayNo}] ${locator.file}${locator.heading ? " > " + locator.heading : ""} L${locator.startLine}-L${locator.endLine}`,
+    );
+    const md = [
+      `# ${report.title}`,
+      "",
+      report.content,
+      "",
+      ...(citationLines.length ? ["## 引用来源", "", ...citationLines, ""] : []),
+    ].join("\n");
+    writeFileSync(picked.filePath, md, "utf-8");
+    return { exported: true, filePath: picked.filePath };
+  });
+  ipcMain.handle("reports:saveNote", async (_e, reportId) => {
+    const report = kb.getReport(Number(reportId));
+    if (!report) throw new Error("报告不存在。");
+    return saveReportAsNote(kb, notebookId(), activeNotebookPath(), report);
   });
   ipcMain.handle("sections:list", () => kb.listSectionSummaries({ notebookId: notebookId() }));
   ipcMain.handle("sections:generate", async (event, opts = {}) => {
@@ -1413,11 +1667,13 @@ app.whenReady().then(async () => {
 });
 
 app.on("before-quit", () => {
+  bgInsightsAbort?.abort();
   mcpServer?.stop().catch(() => {});
   bridge?.close().catch(() => {});
 });
 
 app.on("window-all-closed", () => {
+  bgInsightsAbort?.abort();
   mcpServer?.stop().catch(() => {});
   bridge?.close().catch(() => {});
   kb?.close();

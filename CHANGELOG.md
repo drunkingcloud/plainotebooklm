@@ -11,7 +11,15 @@
   - 支持在设置弹窗显式勾选开放深读工具（`grep_text`、`read_segment`）与委托问答（`ask_notebook`，复用桌面端全文直读/分段精读/深度翻书引擎返回带行号引用的源锚定答案，不写入桌面端可见对话列表）。
   - 设置弹窗新增第 4 个 Tab「MCP 接入」：展示运行状态与当前跟随笔记本、服务开关/端口/权限勾选、Token 显示/复制/重置、一键复制多客户端配置（Antigravity / Claude Code / Cursor / Claude Desktop Stdio）以及最近 20 条外部调用记录。
 - **Stdio CLI MCP 零配置增强**（`apps/cli/src/kb.mjs`）：未传 `KB_DB` 时自动发现桌面端 `userData/kb.db` 与 `config.json` 并按同源规则复用系统凭据管理器 Key；`--notebook` 支持按名称/ID 解析，省略时自动跟随桌面端当前激活笔记本；新增可选 `--extended` 开放 `grep_text` / `read_segment`（默认仍为 4 工具），新增 `plainotebooklm://notebook/overview` Resource；同步同步脱敏 `mcpToken`、版本号与 `neighbor_radius` 上限。
-- **测试覆盖**：新增 `apps/desktop/scripts/test-mcp-server.mjs`（覆盖 401/403 安全门禁、默认 4 工具契约、动态跟随笔记本切换、深读与委托问答工具、调用日志与 Token 轮换），`test-mcp-sdk.mjs` 补充 `--extended` 冒烟；全套 7 项检查全部通过。
+- **MCP 外部 Agent 实测优化**（`apps/desktop/src/mcp-server.mjs`、`packages/core/src/{retrieval.ts,tools.ts,chunker.ts}`）：
+  - 修复 `ask_notebook` 在全文直读模式下将全部未引用切片原文一并返回导致响应体膨胀的问题：仅保留答案实际引用的条目、将跳跃编号（如 `[20]`）紧凑重排为 `[1]`/`[2]`，并将每条摘录截断为 ≤240 字（响应体积从 12.7 万字降至 ~1 千字量级）；
+  - `hybridSearchDetailed` 新增 `sortBy: "relevance" | "position"` 参数，`search_knowledge` 默认按相关度降序返回并在片段头透出 `score`，避免首条结果被前文低分片段顶替；
+  - 扩展 `PLAIN_CHAPTER_RE` 纯文本章节识别正则，新增匹配「部分 / 编 / 幕 / 讲 / 课 / 辑 / 册」（如「第七部分：荒野漂泊摩西十诫」），提升无 Markdown 标题书籍的章节大纲识别率。
+- **报告模式、后台自动摘要与多文档聚合命名**（`packages/core/src/{reports.ts,db.ts}`、`apps/desktop/src/{main.mjs,preload.cjs,renderer/*}`）：
+  - 主区顶栏新增「对话 | 报告」双视图切换（共用右侧原文抽屉，报告内 `[N]` 引用直接点击定位原文）；内置 4 个泛用预设模板（简报文档 / 学习指南 / 常见问题 / 脉络与实体）、自定义报告与「✨ 智能推荐格式」；长文报告采用三级上下文策略（全文直读 / 全书地图+代表切片 / 均匀采样兜底），落库 `reports` 表并支持流式生成/停止、复制、导出 `.md` 与存为笔记；
+  - 导入/扫描后支持低并发后台自动生成来源摘要与推荐问题（设置页可开关），并对未手动命名的自由笔记本执行跨多文档聚合自动命名（离线按公共前缀或「首文件名 等 N 篇」兜底；管理弹窗新增「✨ AI 建议名称」）；
+  - 界面打磨：清理笔记本下拉框里的 `[目录]` 与 `(数字)` 括号计数、左下角「模型设置」更名为「设置」、「生成摘要与问题」更名为「生成报告与问题建议」。
+- **测试覆盖**：新增 `apps/desktop/scripts/test-mcp-server.mjs`（含 `ask_notebook` 引用紧凑重排与体积门禁），`test-core.mjs` 补齐章节正则、相关度排序、报告 CRUD 与多文档命名单测，`test-mcp-sdk.mjs` 补充 `--extended` 冒烟；全套 7 项检查全部通过。
 
 ## [0.3.1] - 2027-01-03
 

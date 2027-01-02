@@ -82,6 +82,18 @@ CREATE TABLE IF NOT EXISTS citations (
   end_line INTEGER NOT NULL,
   quote_snapshot TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS reports (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  notebook_id TEXT NOT NULL REFERENCES notebooks(id) ON DELETE CASCADE,
+  template_key TEXT NOT NULL,
+  title TEXT NOT NULL,
+  prompt TEXT NOT NULL DEFAULT '',
+  content TEXT NOT NULL,
+  citations_json TEXT NOT NULL DEFAULT '[]',
+  mode TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_reports_notebook ON reports(notebook_id, created_at DESC);
 `;
 
 export interface FileRecord {
@@ -110,6 +122,18 @@ export interface ConversationRecord {
   messages: StoredMessage[];
 }
 
+export interface StoredReport {
+  id: number;
+  notebookId: string;
+  templateKey: string;
+  title: string;
+  prompt: string;
+  content: string;
+  citations: StoredCitation[];
+  mode: string;
+  createdAt: string;
+}
+
 export class KnowledgeBase {
   private db: DatabaseSync;
 
@@ -131,6 +155,9 @@ export class KnowledgeBase {
     }
     try {
       this.db.exec("ALTER TABLE notebooks ADD COLUMN aliases_json TEXT NOT NULL DEFAULT '[]'");
+    } catch { /* 重复列错误：列已存在时忽略 */ }
+    try {
+      this.db.exec("ALTER TABLE notebooks ADD COLUMN is_auto_named INTEGER NOT NULL DEFAULT 0");
     } catch { /* 重复列错误：列已存在时忽略 */ }
   }
 
@@ -173,10 +200,11 @@ export class KnowledgeBase {
 
   listNotebooks(): {
     id: string; name: string; rootPath: string; cloudIndexingConsent: boolean;
+    isAutoNamed: boolean;
     fileCount: number; chunkCount: number; embeddingCount: number;
   }[] {
     const rows = this.db.prepare(`
-      SELECT n.id, n.name, n.root_path, n.cloud_indexing_consent,
+      SELECT n.id, n.name, n.root_path, n.cloud_indexing_consent, n.is_auto_named,
         (SELECT COUNT(*) FROM files f WHERE f.notebook_id = n.id) AS file_count,
         (SELECT COUNT(*) FROM chunks c JOIN files f ON f.id = c.file_id WHERE f.notebook_id = n.id) AS chunk_count,
         (SELECT COUNT(*) FROM embeddings e JOIN chunks c ON c.id = e.chunk_id JOIN files f ON f.id = c.file_id WHERE f.notebook_id = n.id) AS embedding_count
@@ -187,6 +215,7 @@ export class KnowledgeBase {
       name: String(r.name),
       rootPath: String(r.root_path),
       cloudIndexingConsent: Number(r.cloud_indexing_consent) === 1,
+      isAutoNamed: Number(r.is_auto_named) === 1,
       fileCount: Number(r.file_count),
       chunkCount: Number(r.chunk_count),
       embeddingCount: Number(r.embedding_count),
@@ -214,10 +243,10 @@ export class KnowledgeBase {
   }
 
   getNotebook(notebookId: string): {
-    id: string; name: string; rootPath: string; cloudIndexingConsent: boolean;
+    id: string; name: string; rootPath: string; cloudIndexingConsent: boolean; isAutoNamed: boolean;
   } | null {
     const row = this.db.prepare(
-      "SELECT id, name, root_path, cloud_indexing_consent FROM notebooks WHERE id = ?",
+      "SELECT id, name, root_path, cloud_indexing_consent, is_auto_named FROM notebooks WHERE id = ?",
     ).get(notebookId) as Record<string, unknown> | undefined;
     if (!row) return null;
     return {
@@ -225,7 +254,29 @@ export class KnowledgeBase {
       name: String(row.name),
       rootPath: String(row.root_path),
       cloudIndexingConsent: Number(row.cloud_indexing_consent) === 1,
+      isAutoNamed: Number(row.is_auto_named) === 1,
     };
+  }
+
+  setNotebookAutoNamed(notebookId: string, isAutoNamed: boolean): void {
+    this.db.prepare("UPDATE notebooks SET is_auto_named = ? WHERE id = ?").run(isAutoNamed ? 1 : 0, notebookId);
+  }
+
+  autoRenameNotebook(notebookId: string, candidateName: string): string | null {
+    const trimmed = String(candidateName ?? "").trim();
+    if (!trimmed) return null;
+    const exists = this.db.prepare("SELECT id FROM notebooks WHERE id = ?").get(notebookId) as { id: string } | undefined;
+    if (!exists) return null;
+    let finalName = trimmed;
+    const isTaken = (n: string) =>
+      Boolean(this.db.prepare("SELECT 1 FROM notebooks WHERE name = ? AND id != ?").get(n, notebookId));
+    if (isTaken(finalName)) {
+      let seq = 2;
+      while (isTaken(`${trimmed} (${seq})`)) seq++;
+      finalName = `${trimmed} (${seq})`;
+    }
+    this.db.prepare("UPDATE notebooks SET name = ?, is_auto_named = 0 WHERE id = ?").run(finalName, notebookId);
+    return finalName;
   }
 
   renameNotebook(notebookId: string, newName: string): string {
@@ -235,7 +286,7 @@ export class KnowledgeBase {
     if (!exists) throw new Error("目标笔记本不存在。");
     const dup = this.db.prepare("SELECT id FROM notebooks WHERE name = ? AND id != ?").get(trimmed, notebookId) as { id: string } | undefined;
     if (dup) throw new Error(`已存在同名笔记本「${trimmed}」。`);
-    this.db.prepare("UPDATE notebooks SET name = ? WHERE id = ?").run(trimmed, notebookId);
+    this.db.prepare("UPDATE notebooks SET name = ?, is_auto_named = 0 WHERE id = ?").run(trimmed, notebookId);
     return trimmed;
   }
 
@@ -267,6 +318,7 @@ export class KnowledgeBase {
         "SELECT c.id FROM chunks c JOIN files f ON f.id = c.file_id WHERE f.notebook_id = ?",
       ).all(notebookId) as { id: number }[];
       for (const { id } of oldChunks) this.db.prepare("DELETE FROM chunks_fts WHERE rowid = ?").run(id);
+      this.db.prepare("DELETE FROM reports WHERE notebook_id = ?").run(notebookId);
       this.db.prepare("DELETE FROM conversations WHERE notebook_id = ?").run(notebookId);
       this.db.prepare("DELETE FROM files WHERE notebook_id = ?").run(notebookId);
       this.db.prepare("DELETE FROM notebooks WHERE id = ?").run(notebookId);
@@ -803,5 +855,71 @@ export class KnowledgeBase {
       })),
     }));
     return { id: Number(conv.id), notebookId, title: String(conv.title), messages };
+  }
+
+  // ---- 报告模式持久化：reports ----
+
+  createReport(params: {
+    notebookId: string;
+    templateKey: string;
+    title: string;
+    prompt?: string;
+    content: string;
+    citations: StoredCitation[];
+    mode: string;
+  }): StoredReport {
+    const info = this.db.prepare(
+      `INSERT INTO reports(notebook_id, template_key, title, prompt, content, citations_json, mode)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    ).run(
+      params.notebookId,
+      params.templateKey,
+      params.title,
+      params.prompt ?? "",
+      params.content,
+      JSON.stringify(params.citations ?? []),
+      params.mode ?? "",
+    );
+    return this.getReport(Number(info.lastInsertRowid))!;
+  }
+
+  listReports(notebookId: string): StoredReport[] {
+    const rows = this.db.prepare(
+      `SELECT id, notebook_id, template_key, title, prompt, content, citations_json, mode, created_at
+       FROM reports WHERE notebook_id = ? ORDER BY created_at DESC, id DESC`,
+    ).all(notebookId) as Record<string, unknown>[];
+    return rows.map((r) => this.mapReportRow(r));
+  }
+
+  getReport(reportId: number): StoredReport | null {
+    const row = this.db.prepare(
+      `SELECT id, notebook_id, template_key, title, prompt, content, citations_json, mode, created_at
+       FROM reports WHERE id = ?`,
+    ).get(reportId) as Record<string, unknown> | undefined;
+    return row ? this.mapReportRow(row) : null;
+  }
+
+  deleteReport(reportId: number): boolean {
+    const info = this.db.prepare("DELETE FROM reports WHERE id = ?").run(reportId);
+    return Number(info.changes) > 0;
+  }
+
+  private mapReportRow(r: Record<string, unknown>): StoredReport {
+    let citations: StoredCitation[] = [];
+    try {
+      const parsed = JSON.parse(String(r.citations_json ?? "[]"));
+      if (Array.isArray(parsed)) citations = parsed as StoredCitation[];
+    } catch { /* ignore */ }
+    return {
+      id: Number(r.id),
+      notebookId: String(r.notebook_id),
+      templateKey: String(r.template_key),
+      title: String(r.title),
+      prompt: String(r.prompt ?? ""),
+      content: String(r.content),
+      citations,
+      mode: String(r.mode ?? ""),
+      createdAt: String(r.created_at ?? ""),
+    };
   }
 }

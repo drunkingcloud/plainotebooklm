@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld("kb", {
   createNotebook: (opts) => ipcRenderer.invoke("notebooks:create", opts),
   switchNotebook: (id) => ipcRenderer.invoke("notebooks:switch", id),
   renameNotebook: (id, newName) => ipcRenderer.invoke("notebooks:rename", id, newName),
+  suggestNotebookTitle: (id) => ipcRenderer.invoke("notebooks:suggestTitle", id),
   deleteNotebook: (id, removeManagedFiles) => ipcRenderer.invoke("notebooks:delete", id, removeManagedFiles),
   pickNotebook: () => ipcRenderer.invoke("notebook:pick"),
   scan: () => ipcRenderer.invoke("notebook:scan"),
@@ -19,6 +20,27 @@ contextBridge.exposeInMainWorld("kb", {
   removeSource: (fileId) => ipcRenderer.invoke("sources:remove", fileId),
   getPathForFile: (file) => webUtils.getPathForFile(file),
   generateInsights: () => ipcRenderer.invoke("insights:generate"),
+  listReportTemplates: () => ipcRenderer.invoke("reports:templates"),
+  listReports: () => ipcRenderer.invoke("reports:list"),
+  getReport: (id) => ipcRenderer.invoke("reports:get", id),
+  generateReport: (payload) => ipcRenderer.invoke("reports:generate", payload),
+  abortReport: (requestId) => ipcRenderer.invoke("reports:abort", requestId),
+  deleteReport: (id) => ipcRenderer.invoke("reports:delete", id),
+  exportReport: (id) => ipcRenderer.invoke("reports:export", id),
+  saveReportAsNote: (id) => ipcRenderer.invoke("reports:saveNote", id),
+  suggestReportFormats: (allowedFileIds) => ipcRenderer.invoke("reports:suggestFormats", allowedFileIds),
+  onReportToken: (cb) => {
+    const handler = (_e, payload) => cb(payload);
+    ipcRenderer.on("report:token", handler);
+    return () => ipcRenderer.removeListener("report:token", handler);
+  },
+  onReportReasoning: (cb) => {
+    const handler = (_e, payload) => cb(payload);
+    ipcRenderer.on("report:reasoning", handler);
+    return () => ipcRenderer.removeListener("report:reasoning", handler);
+  },
+  onSourcesUpdated: (cb) => ipcRenderer.on("sources:updated", (_e, info) => cb(info)),
+  onNotebooksUpdated: (cb) => ipcRenderer.on("notebooks:updated", (_e, info) => cb(info)),
   listSections: () => ipcRenderer.invoke("sections:list"),
   generateSections: (opts) => ipcRenderer.invoke("sections:generate", opts),
   updateSectionSummary: (payload) => ipcRenderer.invoke("sections:update", payload),

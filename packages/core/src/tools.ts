@@ -77,7 +77,10 @@ function ok(text: string, structured: Record<string, unknown>): ToolResult {
 function formatLocators(locators: SourceLocator[]): string {
   if (!locators.length) return "未找到相关片段。";
   return locators
-    .map((l) => `[chunk_id=${l.chunkId}] ${l.file}${l.heading ? " > " + l.heading : ""} (L${l.startLine}-L${l.endLine})\n${l.text}`)
+    .map((l) => {
+      const scorePart = typeof l.score === "number" && Number.isFinite(l.score) ? ` score=${l.score.toFixed(4)}` : "";
+      return `[chunk_id=${l.chunkId}] ${l.file}${l.heading ? " > " + l.heading : ""} (L${l.startLine}-L${l.endLine})${scorePart}\n${l.text}`;
+    })
     .join("\n\n");
 }
 
@@ -148,7 +151,11 @@ export class KnowledgeTools {
         const query = String(args.query ?? "").trim();
         if (!query) return { content: [{ type: "text", text: "query 不能为空。" }], structuredContent: {}, isError: true };
         const topK = Math.min(Math.max(Number(args.top_k ?? 8) || 8, 1), 20);
-        const { locators, distribution } = await hybridSearchDetailed(this.deps, this.scope, query, { topK, diversity: true });
+        const { locators, distribution } = await hybridSearchDetailed(this.deps, this.scope, query, {
+          topK,
+          diversity: true,
+          sortBy: "relevance",
+        });
         const text = distribution ? `${formatLocators(locators)}\n\n${distribution}` : formatLocators(locators);
         return ok(text, { locators, distribution });
       }

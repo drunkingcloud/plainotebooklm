@@ -78,16 +78,54 @@ function summarizeArgs(args) {
     .join(", ");
 }
 
-function formatAskResult(result, notebookName) {
-  const lines = [result.answer || "（模型未返回内容）"];
-  const citedSet = new Set(result.citedNumbers ?? []);
-  const cited = (result.citations ?? []).filter((c) => citedSet.has(c.displayNo));
-  if (cited.length) {
+function trimExcerpt(text, maxChars = 240) {
+  const clean = String(text ?? "").replace(/\s+/g, " ").trim();
+  if (clean.length <= maxChars) return clean;
+  return `${clean.slice(0, maxChars)}…`;
+}
+
+// 精简 ask_notebook 返回体：
+// 1. 仅保留答案实际引用的条目（避免全文直读时把几十条未引用切片原样吐回外部 Agent）
+// 2. 将跳跃编号（如 [20]）重排为紧凑连续编号（[1], [2], ...），同步改写正文与引用列表
+// 3. 每条引用仅携带精简定位 + <=240 字摘录，如需完整原文可凭 chunkId 调 read_source
+function compactAskResult(result, notebookName) {
+  const citedNums = [...new Set((result.citedNumbers ?? []).map(Number).filter(Number.isInteger))].sort((a, b) => a - b);
+  const byNo = new Map((result.citations ?? []).map((c) => [c.displayNo, c]));
+  const remap = new Map();
+  const compactCitations = [];
+  for (const oldNo of citedNums) {
+    const entry = byNo.get(oldNo);
+    if (!entry?.locator) continue;
+    const newNo = compactCitations.length + 1;
+    remap.set(oldNo, newNo);
+    const loc = entry.locator;
+    compactCitations.push({
+      displayNo: newNo,
+      chunkId: loc.chunkId,
+      file: loc.file,
+      heading: loc.heading ?? "",
+      startLine: loc.startLine,
+      endLine: loc.endLine,
+      excerpt: trimExcerpt(loc.text, 240),
+    });
+  }
+
+  let answer = String(result.answer ?? "（模型未返回内容）");
+  if (remap.size > 0) {
+    answer = answer.replace(/\[((?:\s*N?\d+\s*[,，、]?)+)\]/g, (full, inner) => {
+      const nums = [...inner.matchAll(/\d+/g)].map((m) => Number(m[0]));
+      if (!nums.length || !nums.some((n) => remap.has(n))) return full;
+      const mapped = nums.map((n) => remap.get(n) ?? n);
+      return `[${mapped.join(", ")}]`;
+    });
+  }
+
+  const lines = [answer];
+  if (compactCitations.length) {
     lines.push("\n--- 引用来源 ---");
-    for (const c of cited) {
-      const loc = c.locator;
-      const heading = loc.heading ? ` > ${loc.heading}` : "";
-      lines.push(`[${c.displayNo}] ${loc.file}${heading} (L${loc.startLine}-L${loc.endLine}, chunk_id=${loc.chunkId})`);
+    for (const c of compactCitations) {
+      const heading = c.heading ? ` > ${c.heading}` : "";
+      lines.push(`[${c.displayNo}] ${c.file}${heading} (L${c.startLine}-L${c.endLine}, chunk_id=${c.chunkId})`);
     }
   }
   const meta = [
@@ -98,7 +136,13 @@ function formatAskResult(result, notebookName) {
   if (meta.length) {
     lines.push(`\n（${meta.join(" · ")}）`);
   }
-  return lines.join("\n");
+
+  return {
+    text: lines.join("\n"),
+    answer,
+    citedNumbers: compactCitations.map((c) => c.displayNo),
+    citations: compactCitations,
+  };
 }
 
 export function generateMcpToken() {
@@ -248,16 +292,16 @@ export function createDesktopMcpServer({
         },
       }, wrap("ask_notebook", async ({ question, deep_mode = false }) => {
         const result = await ctx.askFn(question, { deepMode: Boolean(deep_mode) });
-        const text = formatAskResult(result, ctx.notebookName);
+        const compact = compactAskResult(result, ctx.notebookName);
         return {
-          content: [{ type: "text", text }],
+          content: [{ type: "text", text: compact.text }],
           structuredContent: {
             notebookId: ctx.notebookId,
             notebookName: ctx.notebookName,
-            answer: result.answer,
+            answer: compact.answer,
             mode: result.mode,
-            citedNumbers: result.citedNumbers ?? [],
-            citations: result.citations ?? [],
+            citedNumbers: compact.citedNumbers,
+            citations: compact.citations,
             segmentInfo: result.segmentInfo ?? null,
             estimatedTokens: result.estimatedTokens ?? null,
             threshold: result.threshold ?? null,

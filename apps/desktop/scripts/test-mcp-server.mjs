@@ -51,22 +51,33 @@ const mcpServer = createDesktopMcpServer({
     tools: new KnowledgeTools({ kb, embeddingProfileId: "none", embed: undefined, rerank: null }, { notebookId: activeNotebookId }),
     allowDeepRead,
     allowAsk,
-    askFn: async (question, { deepMode }) => ({
-      answer: `关于「${question}」：混合检索采用 RRF 融合排序 [1]。`,
-      mode: deepMode ? "agentic" : "full-read",
-      citedNumbers: [1],
-      citations: [
-        {
-          displayNo: 1,
-          locator: { chunkId: 1, file: "架构.md", heading: "检索架构", startLine: 1, endLine: 3, text: "混合检索由向量召回与关键词召回组成" },
+    askFn: async (question, { deepMode }) => {
+      // 模拟全文直读注册了 50 个大片（总计 ~10 万字），答案仅引用第 [20] 片
+      const bigCitations = Array.from({ length: 50 }, (_, idx) => ({
+        displayNo: idx + 1,
+        locator: {
+          chunkId: idx + 1,
+          file: "架构.md",
+          heading: idx === 19 ? "检索架构" : `章节 ${idx + 1}`,
+          startLine: idx * 20 + 1,
+          endLine: idx * 20 + 20,
+          text: idx === 19
+            ? "混合检索由向量召回与关键词召回组成，采用 RRF 融合排序。" + "详述".repeat(300)
+            : "无关背景段落。".repeat(300),
         },
-      ],
-      segmentInfo: null,
-      estimatedTokens: 120,
-      threshold: 100000,
-      usage: { promptTokens: 120, completionTokens: 30, totalTokens: 150 },
-      reason: null,
-    }),
+      }));
+      return {
+        answer: `关于「${question}」：混合检索采用 RRF 融合排序 [20]。`,
+        mode: deepMode ? "agentic" : "full-read",
+        citedNumbers: [20],
+        citations: bigCitations,
+        segmentInfo: null,
+        estimatedTokens: 32000,
+        threshold: 100000,
+        usage: { promptTokens: 32000, completionTokens: 30, totalTokens: 32030 },
+        reason: null,
+      };
+    },
   }),
 });
 
@@ -192,9 +203,14 @@ try {
     assert.ok(segDir.content[0].text.includes("segment_index=0"));
 
     const askRes = await client.callTool({ name: "ask_notebook", arguments: { question: "混合检索怎么排序？" } });
-    assert.ok(askRes.content[0].text.includes("RRF 融合排序"));
+    assert.ok(askRes.content[0].text.includes("RRF 融合排序 [1]"), "ask_notebook 应将跳跃引用 [20] 重排为 [1]");
     assert.ok(askRes.content[0].text.includes("引用来源"));
     assert.equal(askRes.structuredContent?.mode, "full-read");
+    assert.deepEqual(askRes.structuredContent?.citedNumbers, [1], "citedNumbers 应紧凑重排为 [1]");
+    assert.equal(askRes.structuredContent?.citations?.length, 1, "只应返回实际被引用的 1 条引用，绝不吐出未引用的 49 片");
+    assert.equal(askRes.structuredContent?.citations?.[0]?.chunkId, 20);
+    assert.ok((askRes.structuredContent?.citations?.[0]?.excerpt?.length ?? 0) <= 245, "excerpt 应截断在 240 字以内");
+    assert.ok(JSON.stringify(askRes).length < 3000, "整包响应应远小于 3000 字符（避免 12 万字上下文爆炸）");
   });
 
   // 5. 调用日志与 Token 轮换

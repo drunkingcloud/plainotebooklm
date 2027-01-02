@@ -55,7 +55,7 @@
       </button>
 
       <div class="tool-strip">
-        <button type="button" id="gen-insights" class="tool-pill" title="为未生成摘要的来源生成摘要与建议问题">生成摘要与问题</button>
+        <button type="button" id="gen-insights" class="tool-pill" title="补齐缺失的来源摘要与推荐问题，并进入报告模式">生成报告与问题建议</button>
         <button type="button" id="gen-sections" class="tool-pill" title="为长文档生成章节/虚拟节导览摘要，增强多步翻书宏观把握">生成章节导览</button>
       </div>
     </header>
@@ -79,7 +79,7 @@
         <circle cx="12" cy="12" r="3"/>
         <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/>
       </svg>
-      <span>模型设置</span>
+      <span>设置</span>
     </button>
     <button type="button" id="theme-toggle" class="icon-btn theme-toggle-btn" title="切换浅色 / 暗色主题" aria-label="切换主题">
       <svg class="icon-sun" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -104,6 +104,10 @@
           <path d="m13 9 3 3-3 3"/>
         </svg>
       </button>
+      <div class="view-switcher" role="tablist" aria-label="主视图切换">
+        <button type="button" id="view-tab-chat" class="view-tab is-active" role="tab" aria-selected="true" data-main-view="chat">对话</button>
+        <button type="button" id="view-tab-reports" class="view-tab" role="tab" aria-selected="false" data-main-view="reports">报告</button>
+      </div>
       <div class="status-pills">
         <span id="mode-badge" class="mode-pill mode-pill--neutral">模式：—</span>
         <span id="mode-warning" class="warning-pill" hidden></span>
@@ -145,6 +149,66 @@
       </div>
     </form>
   </div>
+
+  <section id="reports-view" class="reports-view" hidden>
+    <div class="reports-inner">
+      <div class="reports-top">
+        <div>
+          <h2>报告工作室</h2>
+          <p class="muted">基于左侧当前勾选的来源生成结构化报告，正文中的引用编号可直接点击定位原文。</p>
+        </div>
+        <div class="reports-top-actions">
+          <button type="button" id="suggest-report-formats" class="mini-btn">✨ 智能推荐格式</button>
+          <button type="button" id="refresh-insights-btn" class="mini-btn">刷新摘要与问题建议</button>
+        </div>
+      </div>
+
+      <div id="report-presets-grid" class="report-presets-grid"></div>
+      <div id="report-suggested-wrap" class="report-suggested-wrap" hidden>
+        <div class="report-section-label">针对当前资料推荐的定制报告</div>
+        <div id="report-suggested-grid" class="report-presets-grid"></div>
+      </div>
+
+      <details id="custom-report-box" class="report-custom-box">
+        <summary>自定义报告（自由指定受众、结构与视角）</summary>
+        <div class="report-custom-body">
+          <input id="custom-report-title" type="text" placeholder="报告标题（可选，如：核心观点批判性分析）">
+          <textarea id="custom-report-prompt" rows="3" placeholder="例如：用客观中立的视角，梳理资料中各方立场差异、核心证据与未解问题，输出 1500 字左右结构化 Markdown 报告。"></textarea>
+          <div class="report-custom-foot">
+            <span id="report-status-line" class="muted"></span>
+            <button type="button" id="custom-report-submit" class="primary-btn">生成自定义报告</button>
+          </div>
+        </div>
+      </details>
+
+      <div class="report-history-bar">
+        <div class="report-section-label">已生成报告</div>
+        <div id="report-history-list" class="report-history-list"></div>
+      </div>
+
+      <article id="report-reader" class="report-reader" hidden>
+        <header class="report-reader-head">
+          <div class="report-reader-meta">
+            <h3 id="report-reader-title"></h3>
+            <span id="report-reader-badge" class="muted"></span>
+          </div>
+          <div class="report-reader-actions">
+            <button type="button" id="report-abort-btn" class="mini-btn danger-btn" hidden>停止生成</button>
+            <button type="button" id="report-copy-btn" class="mini-btn">复制</button>
+            <button type="button" id="report-export-btn" class="mini-btn">导出 .md</button>
+            <button type="button" id="report-savenote-btn" class="mini-btn">存为笔记</button>
+            <button type="button" id="report-delete-btn" class="mini-btn danger-btn">删除</button>
+          </div>
+        </header>
+        <p id="report-reader-hint" class="report-reader-hint" hidden></p>
+        <details id="report-reasoning-box" class="reasoning-box" hidden>
+          <summary>思考过程</summary>
+          <pre id="report-reasoning-pre"></pre>
+        </details>
+        <div id="report-reader-body" class="msg-body"></div>
+      </article>
+    </div>
+  </section>
 </main>
 
 <aside id="drawer-pane">
@@ -248,6 +312,7 @@
         <fieldset class="settings-group">
           <legend>隐私、别名与更新</legend>
           <label class="check"><input name="cloudConsent" type="checkbox"> 允许把本地文本发送到云端接口（embedding / rerank / chat / 摘要）</label>
+          <label class="check"><input name="autoGenerateInsights" type="checkbox"> 导入文件后自动生成来源摘要、推荐问题与主题命名</label>
           <label class="check"><input name="autoCheckUpdates" type="checkbox"> 启动时自动检查 GitHub Releases 更新</label>
           <label>术语 / 译名 / 别名表（每行一组，逗号分隔，当前笔记本生效）<textarea name="aliasesText" rows="3" placeholder="例如：&#10;Dasein, 此在, 亲在&#10;理念, 理型, Form"></textarea></label>
           <div id="update-row">
@@ -339,7 +404,12 @@
 <dialog id="manage-notebook-dialog">
   <form method="dialog" id="manage-notebook-form">
     <h2>管理当前笔记本</h2>
-    <label>重命名<input name="name"></label>
+    <label>重命名
+      <div class="input-with-btn">
+        <input name="name">
+        <button type="button" id="suggest-notebook-title" class="mini-btn" title="综合本笔记本全部来源自动建议一个主题名称">✨ AI 建议名称</button>
+      </div>
+    </label>
     <label class="check" id="delete-managed-row" hidden><input name="removeManagedFiles" type="checkbox" checked> 同时删除托管目录中已导入的文件副本</label>
     <p id="manage-notebook-note" class="muted"></p>
     <menu>

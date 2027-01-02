@@ -12,6 +12,7 @@ export interface SearchOptions {
   maxPerFile?: number; // 多文件检索时单文件第一轮最大占槽数
   diversity?: boolean; // 单文件命中按位置分桶轮询均衡，默认 true
   aliasGroups?: string[][]; // 术语/译名别名组；缺省时从笔记本配置读取
+  sortBy?: "position" | "relevance"; // 结果排序：position 按文档位置（默认，适合拼接上下文），relevance 按相关度降序（适合外部检索工具）
 }
 
 export interface HybridSearchDetail {
@@ -183,10 +184,18 @@ export async function hybridSearchDetailed(
     }
     finalList = [...byChunkId.values()];
   }
+  const sorted = options.sortBy === "relevance" && radius <= 0
+    ? finalList.sort((a, b) =>
+        (b.score ?? -Infinity) - (a.score ?? -Infinity)
+        || a.file.localeCompare(b.file)
+        || a.startLine - b.startLine
+        || a.chunkId - b.chunkId,
+      )
+    : finalList.sort((a, b) =>
+        a.file.localeCompare(b.file) || a.startLine - b.startLine || a.chunkId - b.chunkId,
+      );
   return {
-    locators: finalList.sort((a, b) =>
-      a.file.localeCompare(b.file) || a.startLine - b.startLine || a.chunkId - b.chunkId,
-    ),
+    locators: sorted,
     totalCandidates,
     distribution,
   };
