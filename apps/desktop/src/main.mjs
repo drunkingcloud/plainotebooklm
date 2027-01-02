@@ -15,6 +15,7 @@ import {
 } from "./secret-store.mjs";
 import { createUpdater } from "./updater.mjs";
 import { createLiveBridge } from "./bridge.mjs";
+import { createDesktopMcpServer, generateMcpToken } from "./mcp-server.mjs";
 
 // core 定位：开发期用仓库内 packages/core；打包后 core 经 extraResources 放在 resources/core。
 // .ts 靠 Node 24 type stripping 直接运行（core 只用 erasable 语法）。
@@ -56,12 +57,19 @@ const DEFAULT_CONFIG = {
   proxyUrl: "",
   cloudConsent: false,
   autoCheckUpdates: true,
+  // 桌面端内置 Streamable HTTP MCP 服务
+  mcpEnabled: true,
+  mcpPort: 18770,
+  mcpToken: "",
+  mcpAllowDeepRead: false,
+  mcpAllowAsk: false,
 };
 
 let win;
 let kb;
 let updater;
 let bridge;
+let mcpServer;
 let apiSession = null;
 let directSession = null;
 let proxyRouting = {
@@ -234,6 +242,11 @@ function loadConfig() {
       legacyRerankKeyEncrypted = loaded.legacyEncrypted;
       dirty = true;
     }
+  }
+
+  if (!config.mcpToken) {
+    config.mcpToken = generateMcpToken();
+    dirty = true;
   }
 
   if (dirty) saveConfig(); // 迁移到凭据管理器后清掉 config 里的旧密文
@@ -690,12 +703,170 @@ function planChatMode(scope, deepMode = false) {
   return { mode, estimatedTokens, threshold, fullReadFiles: mode === "full-read" ? sorted : null };
 }
 
+function getMcpStatusView() {
+  const id = notebookId();
+  const base = mcpServer?.getStatus() ?? {
+    running: false,
+    port: Number(config.mcpPort) || 18770,
+    configuredPort: Number(config.mcpPort) || 18770,
+    endpoint: `http://127.0.0.1:${Number(config.mcpPort) || 18770}/mcp`,
+    healthEndpoint: `http://127.0.0.1:${Number(config.mcpPort) || 18770}/health`,
+    lastError: "",
+  };
+  const cliEntryPath = app.isPackaged
+    ? ""
+    : resolve(join(import.meta.dirname, "../../cli/src/kb.mjs"));
+  return {
+    ...base,
+    enabled: Boolean(config.mcpEnabled),
+    allowDeepRead: Boolean(config.mcpAllowDeepRead),
+    allowAsk: Boolean(config.mcpAllowAsk),
+    token: mcpServer?.getToken() || config.mcpToken || "",
+    activeNotebookId: id,
+    activeNotebookName: notebookName(id),
+    dbPath: dbPath(),
+    userDataDir: app.getPath("userData"),
+    cliEntryPath,
+  };
+}
+
+async function runGroundedAsk({
+  question,
+  allowedFileIds,
+  conversationId = null,
+  deepMode = false,
+  persist = true,
+  onToken = () => {},
+  onReasoning = () => {},
+  onStep = () => {},
+  signal,
+}) {
+  assertCloudConsent();
+  const id = notebookId();
+  let targetFileIds = Array.isArray(allowedFileIds) ? allowedFileIds : null;
+  if (!targetFileIds) {
+    const allFiles = kb.listFiles({ notebookId: id });
+    const nonAi = allFiles.filter((f) => !f.isAiNote);
+    targetFileIds = (nonAi.length ? nonAi : allFiles).map((f) => f.id);
+  }
+  if (!targetFileIds.length) {
+    throw new Error("当前笔记本暂无可检索的来源文件，请先导入或勾选来源后再提问。");
+  }
+  const deps = modelDeps();
+  const scope = { notebookId: id, allowedFileIds: targetFileIds };
+  const plan = planChatMode(scope, Boolean(deepMode));
+  let registry = new CitationRegistry();
+  const existing = persist && conversationId ? kb.getConversation(conversationId) : null;
+  const history = (existing?.messages ?? []).slice(-6).map((m) => ({ role: m.role, content: m.content }));
+  const profile = { baseUrl: deps.chatBaseUrl, model: config.chatModel, secretRef: "main" };
+  let lastUsage = null;
+  const onUsage = (u) => { lastUsage = u; };
+  let answer;
+  let mode;
+  let steps = [];
+  let reason = plan.reason ?? null;
+  let segmentInfo = null;
+
+  const runSegmented = async () => {
+    registry = new CitationRegistry();
+    const segBudget = Math.max(16000, Math.min(plan.threshold || 60000, 180000));
+    const segPlan = await planSegmentedRead(deps, scope, question, { budgetTokens: segBudget });
+    const segmentCitations = registry.register(segPlan.segmentChunks);
+    const scatteredCitations = registry.register(segPlan.scatteredChunks);
+    const messages = buildSegmentedReadMessages({
+      mapText: segPlan.mapText,
+      segmentCitations,
+      scatteredCitations,
+      question,
+      history,
+    });
+    answer = await streamChat(profile, deps.resolveSecret, messages, onToken, {
+      signal,
+      onReasoning,
+      onUsage,
+    });
+    mode = "segmented";
+    segmentInfo = `精读 ${segPlan.selectedSegments.length}/${segPlan.totalSegments} 段${segPlan.hasSummaries ? " · 含全书地图" : " · 目录模式"}`;
+  };
+
+  if (plan.mode === "full-read") {
+    const citations = registry.register(plan.fullReadFiles.flatMap((f) => f.chunks));
+    const messages = buildFullReadMessages(citations, plan.fullReadFiles, question, history);
+    try {
+      answer = await streamChat(profile, deps.resolveSecret, messages, onToken, {
+        signal,
+        onReasoning,
+        onUsage,
+      });
+      mode = "full-read";
+    } catch (err) {
+      if (err?.isContextOverflow) {
+        pushRuntimeLog("warn", "chat", `全文直读触发上下文超限，已自动降级为分段精读：${err.message}`);
+        reason = "全文超出模型实际窗口，已自动降级为分段精读";
+        await runSegmented();
+      } else {
+        throw err;
+      }
+    }
+  } else if (plan.mode === "segmented") {
+    await runSegmented();
+  } else {
+    const tools = new KnowledgeTools(deps, scope);
+    const dynamicToolChars = Math.min(120000, Math.max(32000, Math.floor((plan.threshold || 48000) * 1.2)));
+    const result = await runAgenticChat({
+      profile,
+      resolveSecret: deps.resolveSecret,
+      tools,
+      question,
+      history,
+      citations: registry,
+      onToken,
+      onReasoning,
+      onUsage,
+      onStep,
+      signal,
+      maxSteps: 10,
+      maxToolChars: dynamicToolChars,
+      fallbackSearch: () => hybridSearch(deps, scope, question, { topK: 8, neighborRadius: 1 }),
+    });
+    answer = result.answer;
+    mode = result.mode;
+    steps = result.steps;
+    if (result.fallbackReason) {
+      pushRuntimeLog("warn", "chat", `多步翻书降级为混合检索：${result.fallbackReason}`);
+      reason = `降级为混合检索：${result.fallbackReason}`;
+    }
+  }
+  const citations = registry.all();
+  const citedNumbers = parseCitationNumbers(answer, citations.length);
+  let convId = null;
+  if (persist) {
+    convId = existing ? existing.id : kb.createConversation(id);
+    const cited = citations.filter((c) => citedNumbers.includes(c.displayNo));
+    kb.appendExchange(convId, question, answer, cited, mode);
+  }
+  return {
+    answer,
+    citedNumbers,
+    citations: citations.map((c) => ({ displayNo: c.displayNo, locator: c.locator })),
+    mode,
+    steps,
+    usage: lastUsage,
+    segmentInfo,
+    estimatedTokens: plan.estimatedTokens,
+    threshold: plan.threshold,
+    reason,
+    conversationId: convId,
+  };
+}
+
 function registerIpc() {
   const configView = () => {
     const id = notebookId();
     const rootPath = activeNotebookPath();
+    const { mcpToken: _omitMcpToken, ...safeConfig } = config;
     return {
-      ...config,
+      ...safeConfig,
       activeNotebookId: id,
       notebookPath: rootPath,
       activeNotebookManaged: isManagedPath(rootPath),
@@ -742,6 +913,17 @@ function registerIpc() {
     }
     await applyProxyConfig(config.proxyMode, config.proxyUrl, config);
     saveConfig();
+    if (mcpServer) {
+      try {
+        await mcpServer.reconfigure({
+          enabled: Boolean(config.mcpEnabled),
+          port: config.mcpPort,
+          token: config.mcpToken,
+        });
+      } catch (err) {
+        logError("MCP 服务重配失败", err);
+      }
+    }
     return configView();
   });
   ipcMain.handle("models:list", async (_e, draft = {}) => {
@@ -1056,123 +1238,35 @@ function registerIpc() {
     return kb.getConversation(id);
   });
   ipcMain.handle("chat:ask", async (event, question, allowedFileIds, conversationId, requestId, deepMode = false) => {
-    assertCloudConsent();
     if (!Array.isArray(allowedFileIds) || allowedFileIds.length === 0) {
       throw new Error("请先在左侧勾选至少一个来源文件后再提问。");
     }
     const controller = new AbortController();
     if (requestId) activeChats.set(requestId, controller);
     try {
-      const deps = modelDeps();
-      const scope = { notebookId: notebookId(), allowedFileIds };
-      const plan = planChatMode(scope, Boolean(deepMode));
-      let registry = new CitationRegistry();
-      // 历史从库里取最近 3 轮，与渲染层状态解耦，重启后追问仍有上下文
-      const existing = conversationId ? kb.getConversation(conversationId) : null;
-      const history = (existing?.messages ?? []).slice(-6).map((m) => ({ role: m.role, content: m.content }));
-      const profile = { baseUrl: deps.chatBaseUrl, model: config.chatModel, secretRef: "main" };
-      const onToken = (token) => event.sender.send("chat:token", { requestId, token });
-      const onReasoning = (token) => event.sender.send("chat:reasoning", { requestId, token });
-      let lastUsage = null;
-      const onUsage = (u) => { lastUsage = u; };
-      let answer;
-      let mode;
-      let steps = [];
-      let reason = plan.reason ?? null;
-      let segmentInfo = null;
-
-      const runSegmented = async () => {
-        registry = new CitationRegistry();
-        const segBudget = Math.max(16000, Math.min(plan.threshold || 60000, 180000));
-        const segPlan = await planSegmentedRead(deps, scope, question, { budgetTokens: segBudget });
-        const segmentCitations = registry.register(segPlan.segmentChunks);
-        const scatteredCitations = registry.register(segPlan.scatteredChunks);
-        const messages = buildSegmentedReadMessages({
-          mapText: segPlan.mapText,
-          segmentCitations,
-          scatteredCitations,
-          question,
-          history,
-        });
-        answer = await streamChat(profile, deps.resolveSecret, messages, onToken, {
-          signal: controller.signal,
-          onReasoning,
-          onUsage,
-        });
-        mode = "segmented";
-        segmentInfo = `精读 ${segPlan.selectedSegments.length}/${segPlan.totalSegments} 段${segPlan.hasSummaries ? " · 含全书地图" : " · 目录模式"}`;
-      };
-
-      if (plan.mode === "full-read") {
-        const citations = registry.register(plan.fullReadFiles.flatMap((f) => f.chunks));
-        const messages = buildFullReadMessages(citations, plan.fullReadFiles, question, history);
-        try {
-          answer = await streamChat(profile, deps.resolveSecret, messages, onToken, {
-            signal: controller.signal,
-            onReasoning,
-            onUsage,
-          });
-          mode = "full-read";
-        } catch (err) {
-          if (err?.isContextOverflow) {
-            pushRuntimeLog("warn", "chat", `全文直读触发上下文超限，已自动降级为分段精读：${err.message}`);
-            reason = "全文超出模型实际窗口，已自动降级为分段精读";
-            await runSegmented();
-          } else {
-            throw err;
-          }
-        }
-      } else if (plan.mode === "segmented") {
-        await runSegmented();
-      } else {
-        const tools = new KnowledgeTools(deps, scope);
-        const dynamicToolChars = Math.min(120000, Math.max(32000, Math.floor((plan.threshold || 48000) * 1.2)));
-        const result = await runAgenticChat({
-          profile,
-          resolveSecret: deps.resolveSecret,
-          tools,
-          question,
-          history,
-          citations: registry,
-          onToken,
-          onReasoning,
-          onUsage,
-          onStep: (step) => event.sender.send("chat:step", { requestId, step }),
-          signal: controller.signal,
-          maxSteps: 10,
-          maxToolChars: dynamicToolChars,
-          fallbackSearch: () => hybridSearch(deps, scope, question, { topK: 8, neighborRadius: 1 }),
-        });
-        answer = result.answer;
-        mode = result.mode;
-        steps = result.steps;
-        if (result.fallbackReason) {
-          pushRuntimeLog("warn", "chat", `多步翻书降级为混合检索：${result.fallbackReason}`);
-          reason = `降级为混合检索：${result.fallbackReason}`;
-        }
-      }
-      const citations = registry.all();
-      const citedNumbers = parseCitationNumbers(answer, citations.length);
-      // 持久化：只存被引用的引用快照（全文模式注册的片可能很多，全存无意义）
-      const convId = existing ? existing.id : kb.createConversation(notebookId());
-      const cited = citations.filter((c) => citedNumbers.includes(c.displayNo));
-      kb.appendExchange(convId, question, answer, cited, mode);
-      return {
-        answer,
-        citedNumbers,
-        citations: citations.map((c) => ({ displayNo: c.displayNo, locator: c.locator })),
-        mode,
-        steps,
-        usage: lastUsage,
-        segmentInfo,
-        estimatedTokens: plan.estimatedTokens,
-        threshold: plan.threshold,
-        reason,
-        conversationId: convId,
-      };
+      return await runGroundedAsk({
+        question,
+        allowedFileIds,
+        conversationId,
+        deepMode,
+        persist: true,
+        onToken: (token) => event.sender.send("chat:token", { requestId, token }),
+        onReasoning: (token) => event.sender.send("chat:reasoning", { requestId, token }),
+        onStep: (step) => event.sender.send("chat:step", { requestId, step }),
+        signal: controller.signal,
+      });
     } finally {
       if (requestId) activeChats.delete(requestId);
     }
+  });
+  ipcMain.handle("mcp:status", () => getMcpStatusView());
+  ipcMain.handle("mcp:logs", (_e, limit = 20) => mcpServer?.getRecentCalls(limit) ?? []);
+  ipcMain.handle("mcp:rotateToken", () => {
+    const nextToken = generateMcpToken();
+    config.mcpToken = nextToken;
+    mcpServer?.setToken(nextToken);
+    saveConfig();
+    return getMcpStatusView();
   });
   ipcMain.handle("update:state", () => updater.getState());
   ipcMain.handle("update:check", () => updater.check({ silent: false }));
@@ -1286,13 +1380,45 @@ app.whenReady().then(async () => {
   bridge.start().then(({ port }) => {
     console.info(`[bridge] listening on http://127.0.0.1:${port}`);
   }).catch((err) => logError("Live Bridge 启动失败", err));
+
+  mcpServer = createDesktopMcpServer({
+    appVersion: app.getVersion(),
+    port: Number(config.mcpPort) || 18770,
+    token: config.mcpToken,
+    getContext: () => {
+      const id = notebookId();
+      const deps = modelDeps();
+      const scope = { notebookId: id };
+      return {
+        notebookId: id,
+        notebookName: notebookName(id),
+        tools: new KnowledgeTools(deps, scope),
+        allowDeepRead: Boolean(config.mcpAllowDeepRead),
+        allowAsk: Boolean(config.mcpAllowAsk),
+        askFn: (question, { deepMode = false } = {}) =>
+          runGroundedAsk({ question, deepMode, persist: false }),
+      };
+    },
+    onCallLog: (entry) => {
+      if (!entry.ok) {
+        pushRuntimeLog("warn", "mcp", `${entry.tool} 失败：${entry.error}`);
+      }
+    },
+  });
+  if (config.mcpEnabled) {
+    mcpServer.start(config.mcpPort).then((st) => {
+      console.info(`[mcp] Streamable HTTP listening on ${st.endpoint}`);
+    }).catch((err) => logError("桌面端 MCP 服务启动失败", err));
+  }
 });
 
 app.on("before-quit", () => {
+  mcpServer?.stop().catch(() => {});
   bridge?.close().catch(() => {});
 });
 
 app.on("window-all-closed", () => {
+  mcpServer?.stop().catch(() => {});
   bridge?.close().catch(() => {});
   kb?.close();
   if (process.platform !== "darwin") app.quit();

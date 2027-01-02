@@ -6,6 +6,8 @@
 //   KB_RERANK_MODEL=Qwen/Qwen3-Reranker-0.6B         KB_API_KEY_ENV=SILICONFLOW_API_KEY
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -21,11 +23,38 @@ const flag = (name, fallback) => {
   return i >= 0 ? args[i + 1] : fallback;
 };
 
-const dbPath = process.env.KB_DB ?? "./kb.db";
-const userDataDir = process.env.PLAINOTEBOOKLM_USER_DATA ?? process.env.PLAINBASE_USER_DATA ?? (dbPath === ":memory:" ? process.cwd() : dirname(resolve(dbPath)));
-const notebookName = flag("--notebook", "default");
-const notebookId = notebookName;
+function detectDesktopUserDataDir() {
+  if (process.env.PLAINOTEBOOKLM_USER_DATA) return process.env.PLAINOTEBOOKLM_USER_DATA;
+  if (process.env.PLAINBASE_USER_DATA) return process.env.PLAINBASE_USER_DATA;
+  if (process.platform === "win32" && process.env.APPDATA) {
+    return join(process.env.APPDATA, "PlainotebookLM");
+  }
+  if (process.platform === "darwin") {
+    return join(homedir(), "Library", "Application Support", "PlainotebookLM");
+  }
+  return join(process.env.XDG_CONFIG_HOME || join(homedir(), ".config"), "PlainotebookLM");
+}
+
+function resolveDbAndUserData() {
+  if (process.env.KB_DB) {
+    const db = process.env.KB_DB;
+    const ud = process.env.PLAINOTEBOOKLM_USER_DATA
+      ?? process.env.PLAINBASE_USER_DATA
+      ?? (db === ":memory:" ? process.cwd() : dirname(resolve(db)));
+    return { dbPath: db, userDataDir: ud };
+  }
+  const detected = detectDesktopUserDataDir();
+  const desktopDb = join(detected, "kb.db");
+  if (existsSync(desktopDb)) {
+    return { dbPath: desktopDb, userDataDir: detected };
+  }
+  return { dbPath: "./kb.db", userDataDir: dirname(resolve("./kb.db")) };
+}
+
+const { dbPath, userDataDir } = resolveDbAndUserData();
+const explicitNotebookArg = flag("--notebook", null);
 const adminMode = args.includes("--admin");
+const extendedMode = args.includes("--extended");
 
 function desktopNotebookId(rootPath) {
   return createHash("sha256").update(resolve(rootPath).toLowerCase()).digest("hex").slice(0, 12);
@@ -78,6 +107,7 @@ function readSanitizedConfig() {
     const parsed = JSON.parse(readFileSync(cfgPath, "utf-8"));
     const cfg = { ...(parsed?.config ?? {}) };
     delete cfg.apiKey;
+    delete cfg.mcpToken;
     return {
       config: cfg,
       hasLegacyEncryptedKey: Boolean(parsed?.keyEncrypted),
@@ -106,24 +136,83 @@ function isLocalUrl(baseUrl) {
   }
 }
 
+function tryReadKeyringSecret(account) {
+  try {
+    const req = createRequire(import.meta.url);
+    const { Entry } = req("@napi-rs/keyring");
+    return new Entry("PlainotebookLM", account).getPassword() ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function sameOrigin(a, b) {
+  try {
+    return new URL(a).origin === new URL(b).origin;
+  } catch {
+    return String(a ?? "").trim() === String(b ?? "").trim();
+  }
+}
+
+function resolveNotebookTarget(kb, explicitArg) {
+  const notebooks = kb.listNotebooks();
+  if (explicitArg) {
+    const byId = notebooks.find((n) => n.id === explicitArg);
+    if (byId) return { id: byId.id, name: byId.name };
+    const lower = explicitArg.toLowerCase();
+    const byName = notebooks.find((n) => n.name.toLowerCase() === lower);
+    if (byName) return { id: byName.id, name: byName.name };
+    return { id: explicitArg, name: explicitArg };
+  }
+  const activeId = readSanitizedConfig()?.config?.activeNotebookId;
+  if (activeId) {
+    const active = notebooks.find((n) => n.id === activeId);
+    if (active) return { id: active.id, name: active.name };
+  }
+  if (notebooks.length > 0) {
+    return { id: notebooks[0].id, name: notebooks[0].name };
+  }
+  return { id: "default", name: "default" };
+}
+
 function modelDeps(kb) {
-  const baseUrl = process.env.KB_EMBED_BASE_URL;
-  const model = process.env.KB_EMBED_MODEL;
+  const cfg = readSanitizedConfig()?.config ?? {};
+  const chatBaseUrl = cfg.baseUrl ?? "";
+  const baseUrl = process.env.KB_EMBED_BASE_URL || cfg.embedBaseUrl || chatBaseUrl;
+  const model = process.env.KB_EMBED_MODEL || (process.env.KB_DB ? "" : (cfg.embedModel ?? ""));
   const keyEnv = process.env.KB_API_KEY_ENV ?? "KB_API_KEY";
-  const resolveSecret = async () => process.env[keyEnv];
+  const resolveEmbedSecret = async () => {
+    if (process.env[keyEnv]) return process.env[keyEnv];
+    const dedicated = tryReadKeyringSecret("embed-api-key");
+    if (dedicated) return dedicated;
+    if (sameOrigin(baseUrl, chatBaseUrl)) return tryReadKeyringSecret("api-key");
+    return "";
+  };
   const isLocal = isLocalUrl(baseUrl);
   const embed = baseUrl && model
     ? createEmbedder({
         id: "embed", provider: isLocal ? "ollama" : "openai-compatible",
         baseUrl, model, secretRef: "env", dimensions: 0, batchSize: 32,
         queryPrefix: process.env.KB_EMBED_QUERY_PREFIX ?? "", documentPrefix: "", isLocal,
-      }, resolveSecret)
+      }, resolveEmbedSecret)
     : undefined;
-  const rerankModel = process.env.KB_RERANK_MODEL;
-  const rerank = baseUrl && rerankModel && !isLocal
-    ? createReranker({ enabled: true, baseUrl, model: rerankModel, secretRef: "env" }, resolveSecret)
+  const rerankBaseUrl = process.env.KB_RERANK_BASE_URL || cfg.rerankBaseUrl || baseUrl;
+  const rerankModel = process.env.KB_RERANK_MODEL || (process.env.KB_DB ? "" : (cfg.rerankModel ?? ""));
+  const resolveRerankSecret = async () => {
+    if (process.env[keyEnv]) return process.env[keyEnv];
+    const dedicated = tryReadKeyringSecret("rerank-api-key");
+    if (dedicated) return dedicated;
+    if (sameOrigin(rerankBaseUrl, baseUrl)) {
+      const emb = tryReadKeyringSecret("embed-api-key");
+      if (emb) return emb;
+    }
+    if (sameOrigin(rerankBaseUrl, chatBaseUrl)) return tryReadKeyringSecret("api-key");
+    return "";
+  };
+  const rerank = rerankBaseUrl && rerankModel && !isLocalUrl(rerankBaseUrl)
+    ? createReranker({ enabled: true, baseUrl: rerankBaseUrl, model: rerankModel, secretRef: "env" }, resolveRerankSecret)
     : null;
-  return { kb, embeddingProfileId: model ?? "none", embed, rerank, isLocal };
+  return { kb, embeddingProfileId: model || "none", embed, rerank, isLocal };
 }
 
 async function main() {
@@ -132,6 +221,9 @@ async function main() {
     console.error("警告: 当前 Node 的 SQLite 未编译 ENABLE_FTS5，关键词检索不可用。需要 Node 24 LTS 线。");
   }
   const deps = modelDeps(kb);
+  const resolvedNb = resolveNotebookTarget(kb, explicitNotebookArg);
+  const notebookId = resolvedNb.id;
+  const notebookName = resolvedNb.name;
   const scope = { notebookId };
 
   if (args[0] === "scan") {
@@ -153,41 +245,87 @@ async function main() {
     }
     if (!hits.length) console.log("未找到相关片段。");
   } else if (args.includes("--mcp")) {
-    await serveMcp(kb, deps, new KnowledgeTools(deps, scope), { admin: adminMode }); // 传输关闭后才返回
+    await serveMcp(kb, deps, new KnowledgeTools(deps, scope), {
+      admin: adminMode,
+      extended: extendedMode,
+      notebookId,
+      notebookName,
+    }); // 传输关闭后才返回
   } else {
-    console.log("用法:\n  kb scan <目录> --notebook <名称> [--allow-cloud]\n  kb search <问题> --notebook <名称>\n  kb --mcp --notebook <名称> [--admin]");
+    console.log("用法:\n  kb scan <目录> --notebook <名称> [--allow-cloud]\n  kb search <问题> [--notebook <名称或id>]\n  kb --mcp [--notebook <名称或id>] [--extended] [--admin]");
   }
   kb.close();
 }
 
 // MCP stdio 服务：传输层用官方 SDK（握手/版本协商/校验/错误格式由 SDK 负责），
 // 默认仅暴露 4 个只读检索工具（scope 构造时锁死，参数不接受 scope）；
+// 显式传入 --extended 时额外开放深读工具（grep_text / read_segment）；
 // 显式传入 --admin 时额外注册运维管理与桌面端 Live Bridge 控制工具。
-async function serveMcp(kb, deps, tools, { admin = false } = {}) {
-  const server = new McpServer({ name: "plainotebooklm", version: "0.2.0" });
+async function serveMcp(kb, deps, tools, { admin = false, extended = false, notebookId = "default", notebookName = "default" } = {}) {
+  const server = new McpServer({ name: "plainotebooklm", version: "0.3.1" });
   const run = (name) => async (toolArgs) => tools.call(name, toolArgs ?? {});
   server.registerTool("list_sources", {
     description: "列出当前知识库中可检索的来源文件（相对路径、字符数、是否 AI 笔记、摘要）。",
     inputSchema: {},
   }, run("list_sources"));
   server.registerTool("get_outline", {
-    description: "获取来源文件的标题大纲与起始行号。file_id 省略时返回全部文件大纲。",
+    description: "获取来源文件的三槽位章节导览摘要、标题大纲与起始行号。file_id 省略时返回全部文件大纲；无标题长文附带虚拟导航锚点。",
     inputSchema: { file_id: z.number().int().optional().describe("list_sources 返回的文件 id") },
   }, run("get_outline"));
   server.registerTool("search_knowledge", {
     description: "在当前知识库中混合检索（向量+关键词+重排），返回带文件、标题、行号与原文的片段定位对象。引用时使用片段的定位信息，不要自创来源。",
     inputSchema: {
       query: z.string().describe("检索问题或关键词"),
-      top_k: z.number().int().optional().describe("返回片段数，默认 8，最大 20"),
+      top_k: z.number().int().min(1).max(20).optional().describe("返回片段数，默认 8，最大 20"),
     },
   }, run("search_knowledge"));
   server.registerTool("read_source", {
     description: "按 chunk_id 读取片段原文，可带前后相邻片段扩展上下文。",
     inputSchema: {
       chunk_id: z.number().int(),
-      neighbor_radius: z.number().int().optional().describe("前后各带几片，默认 1，最大 3"),
+      neighbor_radius: z.number().int().min(0).max(5).optional().describe("前后各带几片，默认 1，最大 5"),
     },
   }, run("read_source"));
+
+  server.registerResource(
+    "notebook-overview",
+    "plainotebooklm://notebook/overview",
+    {
+      title: "当前笔记本概览",
+      description: "当前锁定笔记本的名称、来源数、总字数及文件清单。",
+      mimeType: "text/plain",
+    },
+    async (uri) => {
+      const listRes = await tools.call("list_sources", {});
+      const files = listRes?.structuredContent?.files ?? [];
+      const totalChars = files.reduce((sum, f) => sum + (Number(f.charCount) || 0), 0);
+      const text = [
+        `笔记本：${notebookName} (${notebookId})`,
+        `来源数：${files.length} 篇（共 ${totalChars.toLocaleString("zh-CN")} 字符）`,
+        "",
+        listRes?.content?.[0]?.text ?? "",
+      ].join("\n");
+      return { contents: [{ uri: uri.href, mimeType: "text/plain", text }] };
+    },
+  );
+
+  if (extended) {
+    server.registerTool("grep_text", {
+      description: "在当前知识库中做全书多词精确字面扫描，返回所有命中切片的行号、命中词与预览。",
+      inputSchema: {
+        terms: z.array(z.string().min(1)).min(1).describe("要扫描的关键词列表"),
+        limit: z.number().int().min(1).max(100).optional().describe("最多返回命中切片数，默认 40"),
+      },
+    }, async ({ terms, limit = 40 }) => tools.grepText(terms, limit));
+
+    server.registerTool("read_segment", {
+      description: "按虚拟分段浏览全书目录或精读整段连续原文。省略 segment_index 返回分段目录。",
+      inputSchema: {
+        segment_index: z.number().int().min(0).optional().describe("分段序号（0 开始）；省略时返回分段目录"),
+        target_segment_tokens: z.number().int().min(4000).max(60000).optional().describe("单段目标估算 token，默认 24000"),
+      },
+    }, async ({ segment_index, target_segment_tokens = 24000 }) => tools.readSegment(segment_index, target_segment_tokens));
+  }
 
   if (admin) {
     // ---- Level A：数据库与运维接管 ----

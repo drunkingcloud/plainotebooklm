@@ -999,7 +999,174 @@ function activateSettingsTab(tabName) {
 }
 
 document.querySelectorAll("[data-settings-tab]").forEach((tab) => {
-  tab.addEventListener("click", () => activateSettingsTab(tab.dataset.settingsTab));
+  tab.addEventListener("click", () => {
+    const name = tab.dataset.settingsTab;
+    activateSettingsTab(name);
+    if (name === "mcp") refreshMcpPanel().catch(() => {});
+  });
+});
+
+let cachedMcpStatus = null;
+
+function buildMcpClientSnippet(preset, status) {
+  const endpoint = status?.endpoint || `http://127.0.0.1:${Number($("settings-form")?.mcpPort?.value) || 18770}/mcp`;
+  const token = status?.token || "<YOUR_MCP_TOKEN>";
+  if (preset === "claude-code") {
+    return `claude mcp add --transport http plainotebooklm ${endpoint} --header "Authorization: Bearer ${token}"`;
+  }
+  if (preset === "cursor") {
+    return JSON.stringify({
+      mcpServers: {
+        plainotebooklm: {
+          url: endpoint,
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        },
+      },
+    }, null, 2);
+  }
+  if (preset === "stdio-cli") {
+    const cliPath = status?.cliEntryPath || "<PLAINOTEBOOKLM_REPO>/apps/cli/src/kb.mjs";
+    const extraArgs = [];
+    if ($("settings-form")?.mcpAllowDeepRead?.checked) extraArgs.push("--extended");
+    return JSON.stringify({
+      mcpServers: {
+        plainotebooklm: {
+          command: "node",
+          args: [cliPath, "--mcp", ...extraArgs],
+        },
+      },
+    }, null, 2);
+  }
+  return JSON.stringify({
+    mcpServers: {
+      plainotebooklm: {
+        serverUrl: endpoint,
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      },
+    },
+  }, null, 2);
+}
+
+function renderMcpSnippet() {
+  const preset = $("mcp-client-preset")?.value || "http-generic";
+  const pre = $("mcp-config-snippet");
+  if (pre) pre.textContent = buildMcpClientSnippet(preset, cachedMcpStatus);
+}
+
+function renderMcpStatus(status) {
+  cachedMcpStatus = status;
+  const pill = $("mcp-status-pill");
+  const scopeNote = $("mcp-scope-note");
+  const endpointInput = $("mcp-endpoint-display");
+  const tokenInput = $("mcp-token-input");
+  if (pill) {
+    pill.classList.remove("is-running", "is-error");
+    if (status?.running) {
+      pill.textContent = `运行中 · 端口 ${status.port}`;
+      pill.classList.add("is-running");
+    } else if (status?.lastError) {
+      pill.textContent = `启动失败：${status.lastError}`;
+      pill.classList.add("is-error");
+    } else {
+      pill.textContent = "已停用";
+    }
+  }
+  if (scopeNote) {
+    scopeNote.textContent = status?.activeNotebookName
+      ? `当前跟随：${status.activeNotebookName}`
+      : "当前跟随桌面端激活笔记本";
+  }
+  if (endpointInput) endpointInput.value = status?.endpoint || "";
+  if (tokenInput) tokenInput.value = status?.token || "";
+  renderMcpSnippet();
+}
+
+function renderMcpCallLogs(logs) {
+  const box = $("mcp-call-logs");
+  if (!box) return;
+  box.textContent = "";
+  if (!Array.isArray(logs) || !logs.length) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.textContent = "暂无外部 Agent 调用记录。";
+    box.appendChild(empty);
+    return;
+  }
+  for (const item of logs) {
+    const row = document.createElement("div");
+    row.className = `mcp-log-row${item.ok ? "" : " is-err"}`;
+    const main = document.createElement("span");
+    main.className = "mcp-log-main";
+    const statusIcon = item.ok ? "✓" : "✕";
+    const argsPart = item.args ? `(${item.args})` : "()";
+    const errPart = item.error ? ` — ${item.error}` : "";
+    main.textContent = `${statusIcon} ${item.tool}${argsPart}${errPart}`;
+    const meta = document.createElement("span");
+    meta.className = "mcp-log-meta";
+    const hhmmss = String(item.ts ?? "").slice(11, 19);
+    meta.textContent = `${item.durationMs ?? 0}ms · ${hhmmss}`;
+    row.append(main, meta);
+    box.appendChild(row);
+  }
+}
+
+async function refreshMcpPanel() {
+  const [status, logs] = await Promise.all([
+    window.kb.getMcpStatus(),
+    window.kb.getMcpLogs(20),
+  ]);
+  renderMcpStatus(status);
+  renderMcpCallLogs(logs);
+}
+
+async function copyTextWithFeedback(text, feedbackText) {
+  const fb = $("mcp-copy-feedback");
+  try {
+    await navigator.clipboard.writeText(text);
+    if (fb) fb.textContent = feedbackText;
+  } catch {
+    if (fb) fb.textContent = "复制失败，请手动选中复制。";
+  }
+}
+
+$("mcp-client-preset")?.addEventListener("change", () => {
+  renderMcpSnippet();
+  const fb = $("mcp-copy-feedback");
+  if (fb) fb.textContent = "";
+});
+
+$("mcp-toggle-token")?.addEventListener("click", () => {
+  const input = $("mcp-token-input");
+  const btn = $("mcp-toggle-token");
+  if (!input || !btn) return;
+  const reveal = input.type === "password";
+  input.type = reveal ? "text" : "password";
+  btn.textContent = reveal ? "隐藏" : "显示";
+});
+
+$("mcp-copy-token")?.addEventListener("click", () => {
+  const token = cachedMcpStatus?.token || $("mcp-token-input")?.value || "";
+  if (token) copyTextWithFeedback(token, "已复制 Bearer Token");
+});
+
+$("mcp-rotate-token")?.addEventListener("click", async () => {
+  const nextStatus = await window.kb.rotateMcpToken();
+  renderMcpStatus(nextStatus);
+  const fb = $("mcp-copy-feedback");
+  if (fb) fb.textContent = "已重置 Token（请同步更新外部 Agent 配置）";
+});
+
+$("mcp-copy-config")?.addEventListener("click", () => {
+  const text = $("mcp-config-snippet")?.textContent || "";
+  if (text) copyTextWithFeedback(text, "已复制客户端配置到剪贴板");
+});
+
+$("mcp-refresh-logs")?.addEventListener("click", async () => {
+  renderMcpCallLogs(await window.kb.getMcpLogs(20));
 });
 
 const dialog = $("settings-dialog");
@@ -1162,6 +1329,17 @@ $("open-settings").addEventListener("click", async () => {
   form.cloudConsent.checked = config.cloudConsent;
   form.autoCheckUpdates.checked = config.autoCheckUpdates !== false;
   form.aliasesText.value = config.aliasesText ?? "";
+  if (form.mcpEnabled) form.mcpEnabled.checked = config.mcpEnabled !== false;
+  if (form.mcpPort) form.mcpPort.value = config.mcpPort ?? 18770;
+  if (form.mcpAllowDeepRead) form.mcpAllowDeepRead.checked = Boolean(config.mcpAllowDeepRead);
+  if (form.mcpAllowAsk) form.mcpAllowAsk.checked = Boolean(config.mcpAllowAsk);
+  const tokenInput = $("mcp-token-input");
+  const toggleTokenBtn = $("mcp-toggle-token");
+  if (tokenInput) tokenInput.type = "password";
+  if (toggleTokenBtn) toggleTokenBtn.textContent = "显示";
+  const mcpFeedback = $("mcp-copy-feedback");
+  if (mcpFeedback) mcpFeedback.textContent = "";
+  refreshMcpPanel().catch(() => {});
   const keyFlags = [
     `Chat Key：${config.hasKey ? "已保存" : "未保存"}`,
     `Embedding 独立 Key：${config.hasEmbedKey ? "已保存" : "未单独设置"}`,
@@ -1212,6 +1390,10 @@ $("save-settings").addEventListener("click", async (event) => {
   const nextFullReadMaxTokens = Math.max(0, Number(form.fullReadMaxTokens.value) || 0);
   const nextCloudConsent = form.cloudConsent.checked;
   const nextAutoCheckUpdates = form.autoCheckUpdates.checked;
+  const nextMcpEnabled = form.mcpEnabled ? form.mcpEnabled.checked : true;
+  const nextMcpPort = Math.min(65535, Math.max(1024, Number(form.mcpPort?.value) || 18770));
+  const nextMcpAllowDeepRead = Boolean(form.mcpAllowDeepRead?.checked);
+  const nextMcpAllowAsk = Boolean(form.mcpAllowAsk?.checked);
   const needsScan = !lastOpenedConfig
     || draft.baseUrl !== lastOpenedConfig.baseUrl
     || draft.embedBaseUrl !== (lastOpenedConfig.embedBaseUrl ?? "")
@@ -1228,6 +1410,10 @@ $("save-settings").addEventListener("click", async (event) => {
     cloudConsent: nextCloudConsent,
     autoCheckUpdates: nextAutoCheckUpdates,
     aliasesText: form.aliasesText.value,
+    mcpEnabled: nextMcpEnabled,
+    mcpPort: nextMcpPort,
+    mcpAllowDeepRead: nextMcpAllowDeepRead,
+    mcpAllowAsk: nextMcpAllowAsk,
   });
   dialog.close();
   if (!needsScan) {

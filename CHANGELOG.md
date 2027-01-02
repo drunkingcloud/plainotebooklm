@@ -4,6 +4,15 @@
 
 ## [Unreleased]
 
+### Added
+- **桌面端内置 Streamable HTTP MCP 服务与外部 Agent 一键接入**（`apps/desktop/src/mcp-server.mjs`、`main.mjs`、`preload.cjs`、`renderer/{index.html,styles.css,app.js}`）：
+  - 基于 `@modelcontextprotocol/sdk` 无状态 `StreamableHTTPServerTransport` 在桌面端主进程提供本地 MCP 端点（默认 `http://127.0.0.1:18770/mcp`），零 Node 依赖、自动复用主进程 `kb.db`、三模型连接、凭据管理器 Key 与代理直连分流；强制 Bearer Token（持久化且可一键重置）与 `Host` / `Origin` 校验。
+  - 默认严格遵守 4 只读工具契约（`list_sources` / `get_outline` / `search_knowledge` / `read_source`，参数绝不接受 `scope`，作用域动态跟随桌面端当前激活笔记本），并暴露 `plainotebooklm://notebook/overview` 只读 Resource。
+  - 支持在设置弹窗显式勾选开放深读工具（`grep_text`、`read_segment`）与委托问答（`ask_notebook`，复用桌面端全文直读/分段精读/深度翻书引擎返回带行号引用的源锚定答案，不写入桌面端可见对话列表）。
+  - 设置弹窗新增第 4 个 Tab「MCP 接入」：展示运行状态与当前跟随笔记本、服务开关/端口/权限勾选、Token 显示/复制/重置、一键复制多客户端配置（Antigravity / Claude Code / Cursor / Claude Desktop Stdio）以及最近 20 条外部调用记录。
+- **Stdio CLI MCP 零配置增强**（`apps/cli/src/kb.mjs`）：未传 `KB_DB` 时自动发现桌面端 `userData/kb.db` 与 `config.json` 并按同源规则复用系统凭据管理器 Key；`--notebook` 支持按名称/ID 解析，省略时自动跟随桌面端当前激活笔记本；新增可选 `--extended` 开放 `grep_text` / `read_segment`（默认仍为 4 工具），新增 `plainotebooklm://notebook/overview` Resource；同步同步脱敏 `mcpToken`、版本号与 `neighbor_radius` 上限。
+- **测试覆盖**：新增 `apps/desktop/scripts/test-mcp-server.mjs`（覆盖 401/403 安全门禁、默认 4 工具契约、动态跟随笔记本切换、深读与委托问答工具、调用日志与 Token 轮换），`test-mcp-sdk.mjs` 补充 `--extended` 冒烟；全套 7 项检查全部通过。
+
 ## [0.3.1] - 2027-01-03
 
 ### Changed

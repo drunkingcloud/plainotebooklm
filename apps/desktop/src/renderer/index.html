@@ -164,6 +164,7 @@
         <button type="button" class="settings-tab is-active" role="tab" aria-selected="true" data-settings-tab="chat">对话模型</button>
         <button type="button" class="settings-tab" role="tab" aria-selected="false" data-settings-tab="retrieval">检索与重排</button>
         <button type="button" class="settings-tab" role="tab" aria-selected="false" data-settings-tab="general">代理与常规</button>
+        <button type="button" class="settings-tab" role="tab" aria-selected="false" data-settings-tab="mcp">MCP 接入</button>
       </div>
     </div>
 
@@ -254,6 +255,56 @@
             <span id="update-status" class="muted"></span>
           </div>
           <p id="settings-note" class="muted"></p>
+        </fieldset>
+      </div>
+
+      <div class="settings-panel" role="tabpanel" data-settings-panel="mcp" hidden>
+        <fieldset class="settings-group">
+          <legend>本地 Streamable HTTP MCP 服务</legend>
+          <div class="mcp-status-bar">
+            <span id="mcp-status-pill" class="mcp-status-pill">检测中…</span>
+            <span id="mcp-scope-note" class="muted"></span>
+          </div>
+          <label class="check"><input name="mcpEnabled" type="checkbox"> 启用本地 MCP HTTP 服务（仅监听 127.0.0.1，跟随桌面端当前笔记本）</label>
+          <div class="settings-grid-2">
+            <label>监听端口<input name="mcpPort" type="number" min="1024" max="65535" step="1"></label>
+            <label>MCP 端点地址<input id="mcp-endpoint-display" type="text" readonly></label>
+          </div>
+          <label>Bearer Token（外部 Agent 鉴权凭证，重启保持不变）
+            <div class="input-with-btn">
+              <input id="mcp-token-input" type="password" readonly autocomplete="off">
+              <button type="button" id="mcp-toggle-token" class="mini-btn">显示</button>
+              <button type="button" id="mcp-copy-token" class="mini-btn">复制</button>
+              <button type="button" id="mcp-rotate-token" class="mini-btn">重置</button>
+            </div>
+          </label>
+          <label class="check"><input name="mcpAllowDeepRead" type="checkbox"> 开放深读工具（grep_text 全书字面扫描、read_segment 整段精读）</label>
+          <label class="check"><input name="mcpAllowAsk" type="checkbox"> 开放委托问答（ask_notebook，调用当前对话模型精读并返回带行号引用答案）</label>
+          <span class="muted inline-status">默认严格暴露 4 个只读工具（list_sources / get_outline / search_knowledge / read_source），绝不接受外部 scope 参数。</span>
+        </fieldset>
+
+        <fieldset class="settings-group">
+          <legend>一键复制客户端配置</legend>
+          <div class="input-with-btn">
+            <select id="mcp-client-preset">
+              <option value="http-generic">Antigravity / 通用 Streamable HTTP</option>
+              <option value="claude-code">Claude Code（命令行添加）</option>
+              <option value="cursor">Cursor（mcp.json）</option>
+              <option value="stdio-cli">Claude Desktop / 离线 Stdio CLI</option>
+            </select>
+            <button type="button" id="mcp-copy-config" class="mini-btn">复制配置</button>
+          </div>
+          <pre id="mcp-config-snippet" class="mcp-snippet"></pre>
+          <span id="mcp-copy-feedback" class="muted inline-status"></span>
+        </fieldset>
+
+        <fieldset class="settings-group">
+          <legend>最近外部调用记录</legend>
+          <div class="mcp-logs-head">
+            <span class="muted">展示最近 20 条工具调用（用于排查外部 Agent 行为）</span>
+            <button type="button" id="mcp-refresh-logs" class="mini-btn">刷新</button>
+          </div>
+          <div id="mcp-call-logs" class="mcp-call-logs"></div>
         </fieldset>
       </div>
     </div>

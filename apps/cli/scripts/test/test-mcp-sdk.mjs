@@ -93,5 +93,30 @@ try {
   console.log("MCP SDK --admin 冒烟通过: 15 工具注册 / list_notebooks / get_app_status / 离线提示");
 } finally {
   await adminClient.close().catch(() => {});
+}
+
+// --extended 模式冒烟：验证 grep_text 与 read_segment 注册及可用性，仍不暴露 scope 参数。
+const extTransport = new StdioClientTransport({
+  command: process.execPath,
+  args: [kbMjs, "--mcp", "--notebook", "smoke", "--extended"],
+  env,
+  stderr: "pipe",
+});
+const extClient = new Client({ name: "plainbase-ext-smoke", version: "0.1.0" });
+try {
+  await extClient.connect(extTransport);
+  const { tools } = await extClient.listTools();
+  const names = tools.map((t) => t.name).sort();
+  assert.deepEqual(names, ["get_outline", "grep_text", "list_sources", "read_segment", "read_source", "search_knowledge"]);
+  for (const t of tools) {
+    assert.ok(!("scope" in (t.inputSchema?.properties ?? {})), `${t.name} 参数不应接受 scope`);
+  }
+  const grepRes = await extClient.callTool({ name: "grep_text", arguments: { terms: ["RRF"] } });
+  assert.ok(grepRes.content[0].text.includes("笔记.md"));
+  const segRes = await extClient.callTool({ name: "read_segment", arguments: {} });
+  assert.ok(segRes.content[0].text.includes("segment_index=0"));
+  console.log("MCP SDK --extended 冒烟通过: 6 工具注册 / grep_text / read_segment");
+} finally {
+  await extClient.close().catch(() => {});
   rmSync(dir, { recursive: true, force: true });
 }

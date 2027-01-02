@@ -76,8 +76,12 @@ chat / embedding / rerank 三个角色各自拥有**独立的 Base URL 与 API K
 - 工具返回稳定 locator 与 structuredContent，不返回展示引用编号。
 - MCP 传输层用官方 SDK（`@modelcontextprotocol/sdk`，McpServer + StdioServerTransport，工具参数以 zod schema 声明）；握手、版本协商、参数校验与错误格式由 SDK 负责，工具逻辑在 core 与传输解耦。
 - `--admin` 运维接管模式（显式开关，默认关闭）：在 4 个只读检索工具之外额外注册数据库/日志/对话/笔记工具（`list_notebooks`、`get_app_status`、`get_logs`、`scan_notebook`、`list_conversations`、`get_conversation`、`delete_conversation`、`save_note`）与桌面端 Live Bridge 工具（`desktop_status`、`desktop_logs`、`desktop_action`）；`scan_notebook` 仅允许扫描已登记笔记本或 `config.json` 中的 `notebookPath`，且不接受/不修改云端索引同意状态；仍不暴露 API Key，默认只读模式契约不变。
+- 桌面端内置 **Streamable HTTP MCP 服务**（`apps/desktop/src/mcp-server.mjs`，默认 `http://127.0.0.1:18770/mcp`）：
+  - 仅监听 `127.0.0.1`，强制 `Authorization: Bearer <token>`（持久 Token，支持设置页一键重置）并校验 `Host` 与 `Origin`（防 DNS rebinding 与浏览器跨站请求）；
+  - 默认严格暴露上述 4 个只读工具 + `plainotebooklm://notebook/overview` 只读 Resource，作用域自动跟随桌面端当前激活笔记本，工具参数绝不接受 `scope`；
+  - 设置弹窗新增「MCP 接入」Tab，支持启停、端口与 Token 管理、一键复制客户端配置（Antigravity / Claude Code / Cursor / Claude Desktop Stdio）、查看最近外部调用记录，并可按需显式勾选开放深读工具（`grep_text`、`read_segment`）与委托问答（`ask_notebook`，复用桌面端长文本引擎返回带行号引用的回答，不污染桌面端对话历史）。
+- Stdio CLI（`apps/cli/src/kb.mjs --mcp`）：未显式传 `KB_DB` 时自动发现桌面端 `userData/kb.db` 与 `config.json`（含按同源规则复用系统凭据管理器 Key）；`--notebook` 支持按名称或 ID 匹配，省略时默认跟随桌面端当前激活笔记本；支持可选 `--extended` 开放 `grep_text` / `read_segment`（默认仍严格 4 工具）。
 - 桌面端 Live Bridge 仅监听 `127.0.0.1`（默认端口 18769），每次启动生成随机 Bearer Token 写入 `userData/bridge.json`（退出清理），拒绝带 `Origin` 头的浏览器请求。
-- `--serve` 鉴权 HTTP 入口**尚未实现**（规划中，见 ROADMAP Later）；实现时必须校验 Origin/Host 防 DNS rebinding 并要求 Bearer Token。
 
 ## 7. 隐私与密钥
 

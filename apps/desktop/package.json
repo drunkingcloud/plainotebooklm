@@ -8,14 +8,17 @@
     "start": "electron .",
     "check-runtime": "electron --version",
     "test:secret-store": "node scripts/test-secret-store.mjs",
+    "test:mcp-server": "node scripts/test-mcp-server.mjs",
     "test:updater": "node scripts/test-updater.mjs",
     "pack:dir": "node scripts/generate-icon.mjs && electron-builder --dir",
     "dist:win": "node scripts/generate-icon.mjs && electron-builder --win nsis portable",
     "dist": "node scripts/generate-icon.mjs && electron-builder"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
     "@napi-rs/keyring": "^2.1.3",
-    "electron-updater": "^6.8.11"
+    "electron-updater": "^6.8.11",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "electron": "^45.8.3",
